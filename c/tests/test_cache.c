@@ -132,6 +132,35 @@ static void test_replace(void) {
     cache_destroy(&c);
 }
 
+static void test_rejected_insert_preserves_evictable_entries(void) {
+    cache_t c;
+    cache_init(&c, 300, CACHE_POLICY_LRU, 0);
+    CHECK(cache_put(&c, 1, dummy(1), 100, 1, 0));
+    CHECK(cache_put(&c, 2, dummy(2), 100, 0, 0));
+    CHECK(cache_put(&c, 3, dummy(3), 100, 1, 0));
+    CHECK(cache_put(&c, 4, dummy(4), 150, 0, 0) == 0);
+    CHECK(cache_peek(&c, 1) == dummy(1));
+    CHECK(cache_peek(&c, 2) == dummy(2));
+    CHECK(cache_peek(&c, 3) == dummy(3));
+    cache_stats s = cache_snapshot(&c);
+    CHECK(s.size == 3 && s.bytes == 300 && s.evictions == 0);
+    cache_destroy(&c);
+}
+
+static void test_rejected_replacement_keeps_pinned_value(void) {
+    cache_t c;
+    cache_init(&c, 200, CACHE_POLICY_LRU, 0);
+    CHECK(cache_put(&c, 1, dummy(1), 100, 1, 0));
+    CHECK(cache_put(&c, 2, dummy(2), 100, 1, 0));
+    CHECK(cache_put(&c, 1, dummy(9), 150, 0, 0) == 0);
+    CHECK(cache_peek(&c, 1) == dummy(1));
+    CHECK(cache_peek(&c, 2) == dummy(2));
+    cache_stats s = cache_snapshot(&c);
+    CHECK(s.size == 2 && s.bytes == 200 && s.pinned == 2);
+    CHECK(s.rejected == 1 && s.evictions == 0);
+    cache_destroy(&c);
+}
+
 static void test_partition_churn(void) {
     cache_t c;
     cache_init(&c, 3000, CACHE_POLICY_LRU, 48);
@@ -238,6 +267,8 @@ int main(void) {
     RUN_TEST(test_hot);
     RUN_TEST(test_partitions);
     RUN_TEST(test_replace);
+    RUN_TEST(test_rejected_insert_preserves_evictable_entries);
+    RUN_TEST(test_rejected_replacement_keeps_pinned_value);
     RUN_TEST(test_partition_churn);
     RUN_TEST(test_oversized);
     RUN_TEST(test_table_stress);

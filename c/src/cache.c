@@ -252,13 +252,28 @@ int cache_put(cache_t *c, uint64_t key, void *value, uint64_t nbytes, int pin,
         return 0;
     }
     cache_entry *old = find_slot(c, key);
+    if (c->max_bytes > 0) {
+        uint64_t remaining = c->max_bytes - (c->bytes - (old ? old->nbytes : 0));
+        uint64_t needed = nbytes > remaining ? nbytes - remaining : 0;
+        if (needed && c->pinned_count) {
+            uint64_t evictable = 0;
+            for (cache_entry *e = c->head; e; e = e->next) {
+                if (e != old && !e->pinned) evictable += e->nbytes;
+            }
+            if (evictable < needed) {
+                c->rejected++;
+                pthread_mutex_unlock(&c->lock);
+                return 0;
+            }
+        }
+    }
     if (old) {
         pin = pin || old->pinned;
         hot = hot || old->hot;
         drop_entry(c, old);
     }
     uint64_t evicted = 0;
-    while (c->max_bytes > 0 && c->bytes + nbytes > c->max_bytes) {
+    while (c->max_bytes > 0 && nbytes > c->max_bytes - c->bytes) {
         cache_entry *victim = pick_victim(c);
         if (!victim) {
             c->rejected++;
