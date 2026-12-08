@@ -77,6 +77,37 @@ static uint32_t partition_of(uint64_t key) {
     return (uint32_t)(key >> 32);
 }
 
+typedef struct {
+    uint32_t key;
+    uint64_t bytes;
+    int used;
+} part_usage;
+
+static part_usage *build_partition_usage(cache_t *c, size_t *mask) {
+    size_t cap = 16;
+    while (cap < c->count * 2) cap *= 2;
+    part_usage *table = xcalloc(cap, sizeof(*table));
+    *mask = cap - 1;
+    for (cache_entry *e = c->head; e; e = e->next) {
+        uint32_t part = partition_of(e->key);
+        size_t i = (size_t)hash_key(part) & *mask;
+        while (table[i].used && table[i].key != part) i = (i + 1) & *mask;
+        table[i].used = 1;
+        table[i].key = part;
+        table[i].bytes += e->nbytes;
+    }
+    return table;
+}
+
+static uint64_t usage_for(part_usage *table, size_t mask, uint32_t part) {
+    size_t i = (size_t)hash_key(part) & mask;
+    while (table[i].used) {
+        if (table[i].key == part) return table[i].bytes;
+        i = (i + 1) & mask;
+    }
+    return 0;
+}
+
 // grow the table when the load factor gets high so probing always finds an
 // empty slot.
 static void grow_table(cache_t *c) {
@@ -101,17 +132,14 @@ static cache_entry *pick_victim(cache_t *c) {
     double best_score = 0;
     uint64_t best_touched = 0;
     uint64_t fair = c->partitions > 0 ? c->max_bytes / (uint64_t)c->partitions : 0;
+    size_t usage_mask = 0;
+    part_usage *usage = c->partitions > 0 ? build_partition_usage(c, &usage_mask) : NULL;
     // partition fairness only kicks in when some partition is over its share
     int any_over = 0;
     if (c->partitions > 0) {
         for (cache_entry *e = c->tail; e; e = e->prev) {
             if (e->pinned) continue;
-            uint64_t usage = 0;
-            uint32_t part = partition_of(e->key);
-            for (cache_entry *x = c->head; x; x = x->next) {
-                if (partition_of(x->key) == part) usage += x->nbytes;
-            }
-            if (usage > fair) {
+            if (usage_for(usage, usage_mask, partition_of(e->key)) > fair) {
                 any_over = 1;
                 break;
             }
@@ -119,13 +147,9 @@ static cache_entry *pick_victim(cache_t *c) {
     }
     for (cache_entry *e = c->tail; e; e = e->prev) {
         if (e->pinned) continue;
-        if (c->partitions > 0 && any_over) {
-            uint64_t usage = 0;
-            uint32_t part = partition_of(e->key);
-            for (cache_entry *x = c->head; x; x = x->next) {
-                if (partition_of(x->key) == part) usage += x->nbytes;
-            }
-            if (usage <= fair) continue; // partition under its fair share
+        if (c->partitions > 0 && any_over &&
+            usage_for(usage, usage_mask, partition_of(e->key)) <= fair) {
+            continue; // partition under its fair share
         }
         // cold entries preferred over hot ones
         if (best && !e->hot && best->hot) {
@@ -159,6 +183,7 @@ static cache_entry *pick_victim(cache_t *c) {
             best_touched = e->touched;
         }
     }
+    free(usage);
     return best;
 }
 

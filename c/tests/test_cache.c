@@ -132,6 +132,18 @@ static void test_replace(void) {
     cache_destroy(&c);
 }
 
+static void test_partition_churn(void) {
+    cache_t c;
+    cache_init(&c, 3000, CACHE_POLICY_LRU, 48);
+    for (uint64_t i = 0; i < 4000; i++) {
+        uint64_t key = ((i % 48) << 32) | i;
+        CHECK(cache_put(&c, key, dummy(i), 1, 0, 0));
+    }
+    cache_stats s = cache_snapshot(&c);
+    CHECK(s.size == 3000 && s.bytes == 3000 && s.evictions == 1000);
+    cache_destroy(&c);
+}
+
 static void test_oversized(void) {
     cache_t c;
     cache_init(&c, 100, CACHE_POLICY_LRU, 0);
@@ -226,6 +238,7 @@ int main(void) {
     RUN_TEST(test_hot);
     RUN_TEST(test_partitions);
     RUN_TEST(test_replace);
+    RUN_TEST(test_partition_churn);
     RUN_TEST(test_oversized);
     RUN_TEST(test_table_stress);
     RUN_TEST(test_table_evict_delete);
