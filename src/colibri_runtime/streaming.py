@@ -678,19 +678,30 @@ class PLEStore:
         with self._lock:
             self.stats.rows_requested += len(keys)
             self.stats.unique_rows += len(unique_keys)
+        values: dict[RowKey, PLERow] = {}
         groups: defaultdict[int, list[int]] = defaultdict(list)
         for shard, row in unique_keys:
-            if self.cache.peek((shard, row)) is None:
+            cached = self.cache.get((shard, row))
+            if cached is None:
                 groups[shard].append(row)
+            else:
+                values[(shard, row)] = cached
         with self._lock:
             for shard, rows in groups.items():
                 self._submit_group(shard, rows, False)
-        values: dict[RowKey, PLERow] = {}
         for key in unique_keys:
-            value = self.cache.get(key)
+            if key in values:
+                continue
+            value = self.cache.get(key, count_miss=False)
             if value is None:
                 with self._lock:
-                    future = self._futures[key]
+                    future = self._futures.get(key)
+                if future is None:
+                    shard, row = key
+                    value = self._materialize(shard, self._load_rows(shard, (row,))[key])
+                    self.cache.put(key, value, value.nbytes)
+                    values[key] = value
+                    continue
                 wait_started = time.perf_counter()
                 try:
                     value, prefetched = future.result()

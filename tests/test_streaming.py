@@ -274,3 +274,20 @@ def test_ple_reads_exactly_sixteen_required_rows(tmp_path):
     assert store.snapshot()["cache"]["bytes"] <= 8 * row_bytes
     store.close()
     index.close()
+
+
+def test_ple_keeps_cached_row_evicted_by_same_request(tmp_path):
+    tiny_file(tmp_path)
+    with SafeTensorIndex(tmp_path) as index:
+        row_bytes = sum(
+            index.tensors[f"model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.{s}"].row_bytes
+            for s in ("weight", "scales", "biases")
+        )
+        with PLEStore(
+            index, row_bytes, layer=0, n_shards=2, rows_per_shard=8, group_size=32, bits=4
+        ) as store:
+            first = np.array(store.get_rows(mx.array([0])))
+            out = np.array(store.get_rows(mx.array([1, 0])))
+            np.testing.assert_array_equal(out[1], first[0])
+            assert store.snapshot()["loaded_bytes"] == 2 * row_bytes
+            assert store.snapshot()["cache"]["bytes"] <= row_bytes
