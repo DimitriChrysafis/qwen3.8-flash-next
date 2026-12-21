@@ -12,7 +12,7 @@ c/test_*
 
 # binaries and debug symbols
 c/qwen38
-*.dSYM
+*.dSYM/
 
 # local notes
 todo.md
