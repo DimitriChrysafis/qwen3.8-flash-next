@@ -427,37 +427,67 @@ class StreamedSparseMoeBlock(nn.Module):
         logits = self.gate(x.astype(mx.float32))
         idx = mx.argpartition(-logits, self.top_k - 1, -1)[..., : self.top_k]
         weights = mx.softmax(mx.take_along_axis(logits, idx, -1), -1, precise=True)
+        shared = mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
+        mx.async_eval(shared)
         mx.eval(idx, weights)
         idx_np = np.asarray(idx).reshape(-1, self.top_k)
         flat_x = x.reshape(-1, x.shape[-1])
-        unique = np.unique(idx_np)
-        unique_ids = unique.tolist()
+        n_tokens = flat_x.shape[0]
+        if n_tokens == 1:
+            row_ids = idx_np[0].tolist()
+            unique_ids = list(dict.fromkeys(row_ids))
+            self.store.prepare(self.layer_idx, unique_ids)
+            self.store.on_block_enter(self.layer_idx, x)
+            slot_map: dict[int, list[int]] = {}
+            for slot, eid in enumerate(row_ids):
+                slot_map.setdefault(eid, []).append(slot)
+            slot_outputs: list[mx.array | None] = [None] * self.top_k
+            for expert_id, expert_slice in self.store.iter_ready(self.layer_idx, unique_ids):
+                result = expert_slice(flat_x).astype(x.dtype)
+                mx.async_eval(result)
+                for slot in slot_map[expert_id]:
+                    slot_outputs[slot] = result
+            stacked = mx.concatenate(slot_outputs, axis=0)
+            routed = (
+                (stacked * weights.reshape(self.top_k, 1)).sum(0, keepdims=True).reshape(x.shape)
+            )
+            self.store.record_route(self.layer_idx, row_ids)
+            self.store.prefetch_predictions(self.layer_idx, unique_ids)
+            return routed + shared
+
+        flat_ids = idx_np.reshape(-1)
+        order = np.argsort(flat_ids, kind="stable")
+        sorted_ids = flat_ids[order]
+        unique_ids_arr, split_idx = np.unique(sorted_ids, return_index=True)
+        unique_ids = unique_ids_arr.tolist()
         self.store.prepare(self.layer_idx, unique_ids)
+        groups: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        ends = list(split_idx[1:]) + [len(order)]
+        for eid, start, end in zip(unique_ids, split_idx, ends, strict=True):
+            pos = order[start:end]
+            groups[eid] = (pos // self.top_k, pos)
         routed_positions = []
         routed_results = []
-        for position, expert_id in enumerate(unique_ids):
-            token, slot = np.nonzero(idx_np == expert_id)
-            positions = token * self.top_k + slot
-            selected = mx.take(flat_x, mx.array(token), axis=0)
-            result = self.store.get(self.layer_idx, expert_id)(selected).astype(x.dtype)
-            ahead = position + self.store.io_window
-            if ahead < len(unique_ids):
-                self.store.request(self.layer_idx, unique_ids[ahead])
+        for expert_id, expert_slice in self.store.iter_ready(self.layer_idx, unique_ids):
+            tokens, positions = groups[expert_id]
+            selected = mx.take(flat_x, mx.array(tokens), axis=0)
+            result = expert_slice(selected).astype(x.dtype)
+            mx.async_eval(result)
             routed_positions.append(mx.array(positions))
             routed_results.append(result)
         positions = mx.concatenate(routed_positions)
         results = mx.concatenate(routed_results, axis=0)
         slots = mx.put_along_axis(
-            mx.zeros((flat_x.shape[0] * self.top_k, x.shape[-1]), dtype=x.dtype),
+            mx.zeros((n_tokens * self.top_k, x.shape[-1]), dtype=x.dtype),
             positions[:, None],
             results,
             axis=0,
         )
-        routed = slots.reshape(flat_x.shape[0], self.top_k, -1)
+        routed = slots.reshape(n_tokens, self.top_k, -1)
         routed = (routed * weights.reshape(-1, self.top_k)[..., None]).sum(1).reshape(x.shape)
-        self.store.record_route(self.layer_idx, idx_np.reshape(-1).tolist())
-        self.store.prefetch_predictions(self.layer_idx, unique.tolist())
-        return routed + mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
+        self.store.record_route(self.layer_idx, flat_ids.tolist())
+        self.store.prefetch_predictions(self.layer_idx, unique_ids)
+        return routed + shared
 
 
 class GatedResidual(nn.Module):

@@ -3,8 +3,8 @@ from __future__ import annotations
 import threading
 import time
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable
-from concurrent.futures import Future
+from collections.abc import Iterable, Iterator, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from dataclasses import asdict, dataclass
 from operator import index as to_index
 from typing import Any
@@ -20,9 +20,13 @@ ExpertKey = tuple[int, int]
 RowKey = tuple[int, int]
 
 
-def _to_mlx(value: Any, dtype_name: str) -> Any:
+def _to_mlx(value: Any, dtype_name: str, stream: Any = None) -> Any:
     if value is None or isinstance(value, mx.array):
         return value
+    if stream is not None:
+        with mx.stream(stream):
+            out = mx.array(value)
+            return out.view(mx.bfloat16) if dtype_name == "BF16" else out
     out = mx.array(value)
     return out.view(mx.bfloat16) if dtype_name == "BF16" else out
 
@@ -104,6 +108,7 @@ class ExpertStore:
         self._transitions: defaultdict[tuple[int, int], Counter] = defaultdict(Counter)
         self._pinned = {self._validate_key(layer, expert) for layer, expert in pinned}
         self._closed = False
+        self._mlx_stream = mx.default_stream(mx.default_device())
         self._detect_layout()
         self._expert_bytes = max(self._layer_expert_bytes(layer) for layer in range(num_layers))
         if self._expert_bytes < 1:
@@ -181,26 +186,29 @@ class ExpertStore:
         self, layer: int, experts: tuple[int, ...], proj: str
     ) -> tuple[list[LinearSlice], int]:
         weight_name = self._name(layer, proj, "weight")
+        weight_dtype = self.index.tensors[weight_name].dtype
         weights = self.index.read_rows_numpy(weight_name, experts)
         row_bytes = self.index.tensors[weight_name].row_bytes
         scales_name = self._name(layer, proj, "scales")
         biases_name = self._name(layer, proj, "biases")
         if scales_name not in self.index.tensors:
-            return [LinearSlice(weight) for weight in weights], row_bytes
+            return [
+                LinearSlice(_to_mlx(weights[i], weight_dtype, self._mlx_stream))
+                for i in range(len(experts))
+            ], row_bytes
+        scales_dtype = self.index.tensors[scales_name].dtype
         scales = self.index.read_rows_numpy(scales_name, experts)
-        biases = (
-            self.index.read_rows_numpy(biases_name, experts)
-            if biases_name in self.index.tensors
-            else None
-        )
+        has_biases = biases_name in self.index.tensors
+        biases = self.index.read_rows_numpy(biases_name, experts) if has_biases else None
+        biases_dtype = self.index.tensors[biases_name].dtype if has_biases else ""
         row_bytes += self.index.tensors[scales_name].row_bytes
         if biases is not None:
             row_bytes += self.index.tensors[biases_name].row_bytes
         return [
             LinearSlice(
-                weights[i],
-                scales[i],
-                None if biases is None else biases[i],
+                _to_mlx(weights[i], weight_dtype, self._mlx_stream),
+                _to_mlx(scales[i], scales_dtype, self._mlx_stream),
+                None if biases is None else _to_mlx(biases[i], biases_dtype, self._mlx_stream),
                 self.group_size,
                 self.bits,
             )
@@ -287,9 +295,30 @@ class ExpertStore:
         self._ensure_open()
         layer = self._validate_key(layer, 0)[0]
         self._harvest_prefetches()
-        experts = list(dict.fromkeys(self._validate_key(layer, expert)[1] for expert in experts))
-        for start in range(0, len(experts), 32):
-            self.request_many(layer, experts[start : start + 32])
+        ordered = list(dict.fromkeys(self._validate_key(layer, expert)[1] for expert in experts))
+        with self._lock:
+            missing = [
+                expert
+                for expert in ordered
+                if self.cache.peek((layer, expert)) is None and (layer, expert) not in self._futures
+            ]
+        if not missing:
+            return
+        missing.sort()
+        workers = getattr(self.index.executor, "_max_workers", 1)
+        if len(missing) <= 16:
+            runs: list[list[int]] = [[missing[0]]]
+            for expert in missing[1:]:
+                if expert == runs[-1][-1] + 1:
+                    runs[-1].append(expert)
+                else:
+                    runs.append([expert])
+            for run in runs:
+                self.request_many(layer, run)
+        else:
+            chunk = max(1, min(32, (len(missing) + workers - 1) // workers))
+            for start in range(0, len(missing), chunk):
+                self.request_many(layer, missing[start : start + chunk])
 
     def _materialize(self, layer: int, value: ExpertSlice) -> ExpertSlice:
         for proj, name in ((value.gate, "gate"), (value.up, "up"), (value.down, "down")):
@@ -396,6 +425,41 @@ class ExpertStore:
             count = self._freq[layer][expert]
         self.cache.put(key, value, value.nbytes, pin=key in self._pinned, hot=count >= 4)
         return value
+
+    def on_block_enter(self, layer: int, x: mx.array) -> None:
+        return None
+
+    def iter_ready(self, layer: int, experts: Sequence[int]) -> Iterator[tuple[int, ExpertSlice]]:
+        self._ensure_open()
+        ready: list[int] = []
+        pending: dict[Future, list[int]] = {}
+        unrequested: list[int] = []
+        with self._lock:
+            for expert_id in experts:
+                key = (layer, expert_id)
+                if self.cache.peek(key) is not None:
+                    ready.append(expert_id)
+                    continue
+                fut = self._futures.get(key)
+                if fut is None:
+                    unrequested.append(expert_id)
+                elif fut.done():
+                    ready.append(expert_id)
+                else:
+                    pending.setdefault(fut, []).append(expert_id)
+        for expert_id in ready:
+            yield expert_id, self.get(layer, expert_id)
+        while pending:
+            wait_started = time.perf_counter()
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            waited = time.perf_counter() - wait_started
+            with self._lock:
+                self.stats.wait_seconds += waited
+            for fut in done:
+                for expert_id in pending.pop(fut):
+                    yield expert_id, self.get(layer, expert_id)
+        for expert_id in unrequested:
+            yield expert_id, self.get(layer, expert_id)
 
     def record_route(self, layer: int, experts: Iterable[int]) -> None:
         self._ensure_open()
@@ -518,6 +582,7 @@ class PLEStore:
         self._futures: dict[RowKey, Future] = {}
         self._lock = threading.RLock()
         self._closed = False
+        self._mlx_stream = mx.default_stream(mx.default_device())
         if self._name(0, "weight") not in index.tensors:
             raise KeyError(f"streamed PLE tensor missing: {self._name(0, 'weight')}")
         for shard in range(n_shards):
@@ -596,9 +661,14 @@ class PLEStore:
         wn = self._name(shard, "weight")
         sn = self._name(shard, "scales")
         bn = self._name(shard, "biases")
+        wd = self.index.tensors[wn].dtype
         weights = self.index.read_rows_numpy(wn, rows)
-        scales = self.index.read_rows_numpy(sn, rows) if sn in self.index.tensors else None
-        biases = self.index.read_rows_numpy(bn, rows) if bn in self.index.tensors else None
+        has_scales = sn in self.index.tensors
+        has_biases = bn in self.index.tensors
+        scales = self.index.read_rows_numpy(sn, rows) if has_scales else None
+        biases = self.index.read_rows_numpy(bn, rows) if has_biases else None
+        sd = self.index.tensors[sn].dtype if has_scales else ""
+        bd = self.index.tensors[bn].dtype if has_biases else ""
         row_bytes = self.index.tensors[wn].row_bytes
         if scales is not None:
             row_bytes += self.index.tensors[sn].row_bytes
@@ -607,9 +677,9 @@ class PLEStore:
         out = {}
         for i, row in enumerate(rows):
             out[(shard, row)] = PLERow(
-                weights[i],
-                None if scales is None else scales[i],
-                None if biases is None else biases[i],
+                _to_mlx(weights[i], wd, self._mlx_stream),
+                None if scales is None else _to_mlx(scales[i], sd, self._mlx_stream),
+                None if biases is None else _to_mlx(biases[i], bd, self._mlx_stream),
                 row_bytes,
             )
         with self._lock:

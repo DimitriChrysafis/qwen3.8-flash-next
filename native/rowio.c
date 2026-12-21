@@ -146,34 +146,6 @@ static PyObject *read_rows(PyObject *Py_UNUSED(module), PyObject *args) {
         Py_END_ALLOW_THREADS
     }
 
-    size_t max_block_size = 0;
-    Py_ssize_t start = 0;
-    while (start < count) {
-        Py_ssize_t end = start + 1;
-        while (end < count &&
-               (requests[end].row == requests[end - 1].row ||
-                requests[end].row == requests[end - 1].row + 1)) {
-            ++end;
-        }
-        Py_ssize_t unique_rows = 1;
-        for (Py_ssize_t i = start + 1; i < end; ++i) {
-            if (requests[i].row != requests[i - 1].row) {
-                ++unique_rows;
-            }
-        }
-        if (row_bytes != 0 &&
-            (size_t)unique_rows > SIZE_MAX / (size_t)row_bytes) {
-            PyMem_Free(requests);
-            PyErr_SetString(PyExc_OverflowError, "requested row data is too large");
-            return NULL;
-        }
-        size_t block_size = (size_t)unique_rows * (size_t)row_bytes;
-        if (block_size > max_block_size) {
-            max_block_size = block_size;
-        }
-        start = end;
-    }
-
     PyObject *output = PyBytes_FromStringAndSize(NULL, output_size);
     if (output == NULL) {
         PyMem_Free(requests);
@@ -184,15 +156,11 @@ static PyObject *read_rows(PyObject *Py_UNUSED(module), PyObject *args) {
     unsigned long long pread_calls = 0;
     int read_errno = 0;
     int failed = 0;
-    char *block = malloc(max_block_size == 0 ? 1 : max_block_size);
-    if (block == NULL) {
-        Py_DECREF(output);
-        PyMem_Free(requests);
-        return PyErr_NoMemory();
-    }
+    char *block = NULL;
+    size_t block_cap = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    start = 0;
+    Py_ssize_t start = 0;
     while (start < count) {
         Py_ssize_t end = start + 1;
         while (end < count &&
@@ -202,9 +170,16 @@ static PyObject *read_rows(PyObject *Py_UNUSED(module), PyObject *args) {
         }
 
         Py_ssize_t unique_rows = 1;
+        int direct = 1;
+        Py_ssize_t base_out = requests[start].output_index;
         for (Py_ssize_t i = start + 1; i < end; ++i) {
             if (requests[i].row != requests[i - 1].row) {
                 ++unique_rows;
+            } else {
+                direct = 0;
+            }
+            if (requests[i].output_index != base_out + (i - start)) {
+                direct = 0;
             }
         }
         size_t block_size = (size_t)unique_rows * (size_t)row_bytes;
@@ -215,14 +190,35 @@ static PyObject *read_rows(PyObject *Py_UNUSED(module), PyObject *args) {
             failed = 1;
             break;
         }
-        if (row_bytes != 0 &&
-            !read_fully(fd, block, block_size, offset, &pread_calls,
+        if (row_bytes == 0) {
+            ++pread_calls;
+            start = end;
+            continue;
+        }
+        if (direct) {
+            if (!read_fully(fd, output_buffer + base_out * row_bytes,
+                            block_size, offset, &pread_calls, &read_errno)) {
+                failed = 1;
+                break;
+            }
+            bytes_read += block_size;
+            start = end;
+            continue;
+        }
+        if (block_size > block_cap) {
+            char *next = realloc(block, block_size);
+            if (next == NULL) {
+                read_errno = ENOMEM;
+                failed = 1;
+                break;
+            }
+            block = next;
+            block_cap = block_size;
+        }
+        if (!read_fully(fd, block, block_size, offset, &pread_calls,
                         &read_errno)) {
             failed = 1;
             break;
-        }
-        if (row_bytes == 0) {
-            ++pread_calls;
         }
         bytes_read += block_size;
         for (Py_ssize_t i = start; i < end; ++i) {

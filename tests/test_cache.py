@@ -40,6 +40,31 @@ def test_rejected_replacement_preserves_existing_value() -> None:
     assert snapshot["bytes"] == 2
 
 
+def test_reinsert_after_eviction_uses_fresh_version() -> None:
+    cache = ExpertCache(max_bytes=4, policy="lru")
+    assert cache.put("a", 1, nbytes=2)
+    assert cache.put("b", 2, nbytes=2)
+    assert cache.put("c", 3, nbytes=2)
+    assert cache.peek("a") is None
+    assert cache.put("a", 4, nbytes=2)
+    assert cache.peek("b") is None
+    assert cache.put("d", 5, nbytes=2)
+    assert cache.peek("c") is None
+    assert cache.peek("a") == 4
+    assert cache.peek("d") == 5
+
+
+def test_pinned_rejection_preserves_unpinned_entries() -> None:
+    cache = ExpertCache(max_bytes=4, policy="adaptive", partitions=2)
+    assert cache.put((0, 0), "p", nbytes=3, pin=True)
+    assert cache.put((0, 1), "u", nbytes=1)
+    assert not cache.put((1, 0), "too_big", nbytes=2)
+    assert cache.peek((0, 0)) == "p"
+    assert cache.peek((0, 1)) == "u"
+    assert cache.snapshot()["evictions"] == 0
+    assert cache.snapshot()["rejected"] == 1
+
+
 def test_cache_requires_positive_limits() -> None:
     with pytest.raises(ValueError, match="max_items"):
         ExpertCache(max_items=0)
