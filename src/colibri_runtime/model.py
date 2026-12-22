@@ -230,6 +230,9 @@ class RotaryEmbedding:
         return mx.cos(emb), mx.sin(emb)
 
 
+ATTENTION_CHUNK = 1024
+
+
 class QSAIndexer(nn.Module):
     def __init__(self, args):
         super().__init__()
@@ -252,47 +255,58 @@ class QSAIndexer(nn.Module):
         self.q_layernorm = RMSNorm(self.head_dim, eps=args.rms_norm_eps)
         self.k_layernorm = RMSNorm(self.head_dim, eps=args.rms_norm_eps)
 
+    def _pool(self, raw, first, rope):
+        bsz, tokens, _ = raw.shape
+        blocks = raw.reshape(bsz, tokens // self.compress_ratio, self.compress_ratio, -1)
+        pooled = self.k_layernorm(blocks.astype(mx.float32).mean(2).astype(raw.dtype))
+        starts = (first + mx.arange(pooled.shape[1])) * self.compress_ratio
+        cos, sin = rope(starts[None])
+        return _rope_partial(pooled, cos, sin)
+
     def __call__(self, x, rope, cache, offset):
         bsz, seq, _ = x.shape
         qk = self.index_qk_proj(x)
         split = self.n_heads * self.head_dim
-        q = qk[..., :split].reshape(bsz, seq, self.n_heads, self.head_dim)
-        raw_k = qk[..., split:].reshape(bsz, seq, self.head_dim)
-        if cache is not None:
-            raw_k = cache.update(raw_k)
-        kv_len = raw_k.shape[1]
-        if kv_len <= self.token_budget:
+        cache = _IndexerCache() if cache is None else cache
+        cache.update(qk[..., split:], self.compress_ratio, lambda *new: self._pool(*new, rope))
+        if offset + seq <= self.token_budget:
             return None
-        n_blocks = kv_len // self.compress_ratio
-        pooled = raw_k[:, : n_blocks * self.compress_ratio].reshape(
-            bsz, n_blocks, self.compress_ratio, self.head_dim
-        )
-        pooled = self.k_layernorm(pooled.astype(mx.float32).mean(2).astype(raw_k.dtype))
-        starts = mx.arange(n_blocks) * self.compress_ratio
-        cos, sin = rope(starts[None])
-        pooled = _rope_partial(pooled, cos, sin)
-        q_pos = mx.arange(offset, offset + seq)
-        cos, sin = rope(q_pos[None])
+        q = qk[..., :split].reshape(bsz, seq, self.n_heads, self.head_dim)
+        cos, sin = rope(mx.arange(offset, offset + seq)[None])
         q = _rope_partial(self.q_layernorm(q), cos[:, :, None], sin[:, :, None])
-        scores = mx.einsum("bshd,bnd->bsnh", q.astype(mx.float32), pooled.astype(mx.float32))
+        return q.astype(mx.float32), cache.pooled.astype(mx.float32)
+
+    def _top(self, q, pooled, visible=None):
+        scores = mx.einsum("bshd,bnd->bsnh", q, pooled)
         scores = mx.maximum(scores, 0).sum(-1) / math.sqrt(self.head_dim)
-        block_end = starts + self.compress_ratio - 1
-        visible = block_end[None, None] <= q_pos[None, :, None]
-        scores = mx.where(visible, scores, -mx.inf)
-        k = min(self.block_topk, n_blocks)
-        top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
-        keep_block = mx.zeros((bsz, seq, n_blocks + 1), dtype=mx.bool_)
+        if visible is not None:
+            scores = mx.where(visible, scores, -mx.inf)
+        k = min(self.block_topk, pooled.shape[1])
+        return mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
+
+    def positions(self, q, pooled, kv_len):
+        blocks = mx.sort(self._top(q, pooled).reshape(-1))
+        tokens = blocks[:, None] * self.compress_ratio + mx.arange(self.compress_ratio)
+        tail = mx.arange(pooled.shape[1] * self.compress_ratio, kv_len)
+        return mx.concatenate([tokens.reshape(-1).astype(tail.dtype), tail])
+
+    def mask(self, q, pooled, first, kv_len):
+        bsz, seq = q.shape[:2]
+        n_blocks = kv_len // self.compress_ratio
+        key_pos = mx.arange(kv_len)[None, None]
+        q_pos = mx.arange(first, first + seq)[None, :, None]
+        block_end = (mx.arange(n_blocks) + 1) * self.compress_ratio - 1
+        visible = block_end[None, None] <= q_pos
+        top = self._top(q, pooled[:, :n_blocks], visible)
         top = mx.where(mx.take_along_axis(visible, top, -1), top, n_blocks)
-        keep_block = mx.put_along_axis(keep_block, top, mx.array(True), -1)[..., :n_blocks]
-        keep = mx.repeat(keep_block, self.compress_ratio, -1)
-        tail = kv_len - n_blocks * self.compress_ratio
+        keep = mx.zeros((bsz, seq, n_blocks + 1), dtype=mx.bool_)
+        keep = mx.put_along_axis(keep, top, mx.array(True), -1)[..., :n_blocks]
+        keep = mx.repeat(keep, self.compress_ratio, -1)
+        tail = kv_len - keep.shape[-1]
         if tail:
             keep = mx.concatenate([keep, mx.zeros((bsz, seq, tail), dtype=mx.bool_)], -1)
-        key_pos = mx.arange(kv_len)[None, None]
-        qp = q_pos[None, :, None]
-        own_start = ((qp + 1) // self.compress_ratio) * self.compress_ratio
-        own_tail = (key_pos >= own_start) & (key_pos <= qp)
-        return ((keep | own_tail) & (key_pos <= qp))[:, None]
+        own_start = ((q_pos + 1) // self.compress_ratio) * self.compress_ratio
+        return ((keep | (key_pos >= own_start)) & (key_pos <= q_pos))[:, None]
 
 
 class Attention(nn.Module):
@@ -314,7 +328,7 @@ class Attention(nn.Module):
     def __call__(self, x, rope, mask, cache, idx_cache):
         bsz, seq, _ = x.shape
         offset = cache.offset if cache is not None else 0
-        sparse = self.indexer(x, rope, idx_cache, offset)
+        index = self.indexer(x, rope, idx_cache, offset)
         q, gate = mx.split(self.q_proj(x).reshape(bsz, seq, self.n_heads, -1), 2, -1)
         gate = gate.reshape(bsz, seq, -1)
         q = self.q_norm(q).transpose(0, 2, 1, 3)
@@ -325,17 +339,33 @@ class Attention(nn.Module):
         k = _rope_partial(k, cos[:, None], sin[:, None])
         if cache is not None:
             k, v = cache.update_and_fetch(k, v)
-        if sparse is not None:
-            if mask is None or isinstance(mask, str):
-                mask = sparse
-            elif mask.dtype == mx.bool_:
-                mask = mask & sparse
-            else:
-                neg = mx.finfo(q.dtype).min
-                mask = mask + mx.where(sparse, mx.array(0, q.dtype), mx.array(neg, q.dtype))
-        out = scaled_dot_product_attention(q, k, v, cache=cache, scale=self.scale, mask=mask)
+        if index is None:
+            out = scaled_dot_product_attention(q, k, v, cache=cache, scale=self.scale, mask=mask)
+        elif bsz == seq == 1:
+            chosen = self.indexer.positions(*index, k.shape[2])
+            k, v = mx.take(k, chosen, axis=2), mx.take(v, chosen, axis=2)
+            out = scaled_dot_product_attention(q, k, v, cache=cache, scale=self.scale, mask=None)
+        else:
+            out = self._sparse_attention(q, k, v, index, offset)
+        if idx_cache is not None:
+            out = mx.depends(out, idx_cache.state)
         out = out.transpose(0, 2, 1, 3).reshape(bsz, seq, -1)
         return self.o_proj(out * mx.sigmoid(gate))
+
+    def _sparse_attention(self, q, k, v, index, offset):
+        index_q, pooled = index
+        out = []
+        for start in range(0, q.shape[2], ATTENTION_CHUNK):
+            part = q[:, :, start : start + ATTENTION_CHUNK]
+            end = offset + start + part.shape[2]
+            chunk_q = index_q[:, start : start + ATTENTION_CHUNK]
+            allowed = self.indexer.mask(chunk_q, pooled, offset + start, end)
+            out.append(
+                mx.fast.scaled_dot_product_attention(
+                    part, k[:, :, :end], v[:, :, :end], scale=self.scale, mask=allowed
+                )
+            )
+        return mx.concatenate(out, axis=2)
 
 
 class GatedDeltaNet(nn.Module):
@@ -755,20 +785,35 @@ class Qwen4ExpModel(nn.Module):
 
 
 class _IndexerCache(_BaseCache):
-    def __init__(self):
-        self.keys = None
+    step = 256
 
-    def update(self, keys):
-        self.keys = keys if self.keys is None else mx.concatenate([self.keys, keys], 1)
-        return self.keys
+    def __init__(self):
+        self.raw = None
+        self.blocks = None
+        self.count = 0
+
+    @property
+    def pooled(self):
+        return self.blocks[:, : self.count]
+
+    def update(self, raw, ratio, pool):
+        raw = raw if self.raw is None else mx.concatenate([self.raw, raw], 1)
+        new = raw.shape[1] // ratio
+        if new:
+            pooled = pool(raw[:, : new * ratio], self.count)
+            end = self.count + new
+            if self.blocks is None or end > self.blocks.shape[1]:
+                size = (new + self.step - 1) // self.step * self.step
+                room = mx.zeros((raw.shape[0], size, raw.shape[2]), dtype=raw.dtype)
+                kept = [] if self.blocks is None else [self.pooled]
+                self.blocks = mx.concatenate([*kept, room], 1)
+            self.blocks[:, self.count : end] = pooled
+            self.count = end
+        self.raw = mx.contiguous(raw[:, new * ratio :])
 
     @property
     def state(self):
-        return self.keys
-
-    @state.setter
-    def state(self, value):
-        self.keys = value
+        return [array for array in (self.raw, self.blocks) if array is not None]
 
 
 class _AttnCache(KVCache):

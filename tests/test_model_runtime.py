@@ -23,7 +23,7 @@ def test_activations_and_caches_keep_checkpoint_dtype(tmp_path):
         cache = model.make_cache()
         assert model(mx.array([chunk]), cache=cache).dtype == mx.bfloat16
         assert cache[2].keys.dtype == mx.bfloat16
-        assert cache[2].indexer.keys.dtype == mx.bfloat16
+        assert cache[2].indexer.raw.dtype == mx.bfloat16
     model.close()
 
 
@@ -145,4 +145,30 @@ def test_logits_to_keep_matches_the_full_forward(tmp_path, keep):
         outputs.append(np.array(mx.concatenate([prompt, after], 1).astype(mx.float32)))
     assert outputs[1].shape[1] == keep + 1
     np.testing.assert_allclose(outputs[1], outputs[0], rtol=1e-2, atol=1e-2)
+    model.close()
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_sparse_attention_agrees_across_chunks_and_steps(tmp_path, monkeypatch, batch):
+    build_checkpoint(tmp_path)
+    model, _ = load_model(tmp_path, expert_budget_bytes=1 << 20, ple_budget_bytes=1 << 16)
+    layer = model.layers[2]
+    x = mx.random.normal((batch, 23, 64), key=mx.random.key(0)).astype(mx.bfloat16)
+
+    def run(sizes):
+        cache = model.make_cache()[2]
+        parts = mx.split(x, np.cumsum(sizes)[:-1].tolist(), axis=1)
+        out = [
+            layer.self_attn(
+                part, model.model.rope, None if size == 1 else "causal", cache, cache.indexer
+            )
+            for part, size in zip(parts, sizes, strict=True)
+        ]
+        return np.array(mx.concatenate(out, 1).astype(mx.float32))
+
+    whole = run([23])
+    monkeypatch.setattr("colibri_runtime.model.ATTENTION_CHUNK", 5)
+    np.testing.assert_allclose(run([23]), whole, atol=2e-2)
+    np.testing.assert_allclose(run([1] * 23), whole, atol=2e-2)
+    np.testing.assert_allclose(run([9, 1, 2, 7, 4]), whole, atol=2e-2)
     model.close()
