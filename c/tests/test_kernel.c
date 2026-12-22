@@ -264,13 +264,17 @@ static void test_gemm_q4(void) {
     float *Wd = xmalloc(N * K * sizeof(float));
     kernel_dequant_q4(W, scales, biases, N, K, 64, Wd);
     gemm_fp32(M, N, K, A, Wd, ref);
-    for (int i = 0; i < M * N; i++) CHECK(close_enough(C[i], ref[i], 1e-4f));
+    // 16-bit activations: the error follows the size of the inputs, not of a
+    // result that may have cancelled
+    float size = 0;
+    for (int i = 0; i < M * N; i++) size += ref[i] * ref[i] / (M * N);
+    for (int i = 0; i < M * N; i++) CHECK(fabsf(C[i] - ref[i]) <= 1e-4f * sqrtf(size));
     free(Wd);
 }
 
 static void test_gemm_q4_shapes(void) {
     uint64_t st = 43;
-    enum { MAXM = 9, N = 700, K = 512 };
+    enum { MAXM = 17, N = 700, K = 512 };
     float *A = xmalloc(MAXM * K * sizeof(float));
     uint32_t *W = xmalloc(N * K / 8 * sizeof(uint32_t));
     float *scales = xmalloc(N * 16 * sizeof(float)), *biases = xmalloc(N * 16 * sizeof(float));

@@ -10,8 +10,8 @@
 
 #include "util.h"
 
-#define Q4_THREAD_MIN (1 << 19)
-#define Q4_UNPACK_MIN 8
+#define Q4_CHUNK_MIN (1 << 18)
+#define Q4_UNPACK_MIN 16
 #define Q4_UNPACK_ROWS 64
 
 static float sum_squares(const float *x, size_t n) {
@@ -249,7 +249,9 @@ void gemm_bf16(int M, int N, int K, const float *A, const uint16_t *W,
 
 typedef struct {
     int M, N, K, group_size, chunk;
-    const float *A, *xsum;
+    const float *A;
+    const uint8_t *fixed;       // activations as 16-bit fixed point, see to_fixed
+    const float *steps, *sums;  // per token and group
     const uint32_t *W;
     const void *scales, *biases;
     int bf16;
@@ -280,37 +282,72 @@ static inline void widen_q4(const uint8_t *packed, float32x4_t out[8]) {
     }
 }
 
-// one weight row against m activation rows, decoding the weights once
+// activations as 16-bit fixed point with one step per group. each 32 values
+// are stored as low bytes then high bytes, even positions before odd ones, to
+// line up with the nibbles of a packed weight row
+static void to_fixed(const float *x, int groups, int group_size, uint8_t *out, float *steps,
+                     float *sums) {
+    for (int g = 0; g < groups; g++, x += group_size) {
+        float top;
+        vDSP_maxmgv(x, 1, &top, (vDSP_Length)group_size);
+        vDSP_sve(x, 1, &sums[g], (vDSP_Length)group_size);
+        steps[g] = top / 32767.0f;
+        float inv = top > 0 ? 32767.0f / top : 0;
+        for (int at = 0; at < group_size; at += 32, out += 64) {
+            int16x8_t v[4];
+            for (int i = 0; i < 4; i++) {
+                float32x4_t a = vmulq_n_f32(vld1q_f32(x + at + i * 8), inv);
+                float32x4_t b = vmulq_n_f32(vld1q_f32(x + at + i * 8 + 4), inv);
+                v[i] = vqmovn_high_s32(vqmovn_s32(vcvtnq_s32_f32(a)), vcvtnq_s32_f32(b));
+            }
+            uint8x16_t even0 = vreinterpretq_u8_s16(vuzp1q_s16(v[0], v[1]));
+            uint8x16_t even1 = vreinterpretq_u8_s16(vuzp1q_s16(v[2], v[3]));
+            uint8x16_t odd0 = vreinterpretq_u8_s16(vuzp2q_s16(v[0], v[1]));
+            uint8x16_t odd1 = vreinterpretq_u8_s16(vuzp2q_s16(v[2], v[3]));
+            vst1q_u8(out, vuzp1q_u8(even0, even1));
+            vst1q_u8(out + 16, vuzp1q_u8(odd0, odd1));
+            vst1q_u8(out + 32, vuzp2q_u8(even0, even1));
+            vst1q_u8(out + 48, vuzp2q_u8(odd0, odd1));
+        }
+    }
+}
+
+// one weight row against m rows of fixed point activations
 static inline __attribute__((always_inline)) void dot_q4(
-    const int m, const float *a, int K, const float *xsum, const uint8_t *w,
-    const float *scales, const float *biases, int groups, int group_size,
+    const int m, const uint8_t *x, size_t stride, const float *steps, const float *sums,
+    const uint8_t *w, const float *scales, const float *biases, int groups, int group_size,
     float *c, int N) {
-    float32x4_t total[4][4];
+    const uint8x16_t mask = vdupq_n_u8(15);
+    float32x4_t total[4];
     float shift[4] = {0};
-    for (int t = 0; t < m; t++)
-        for (int i = 0; i < 4; i++) total[t][i] = vdupq_n_f32(0);
+    for (int t = 0; t < m; t++) total[t] = vdupq_n_f32(0);
     for (int g = 0; g < groups; g++) {
-        float32x4_t sum[4][4];
-        for (int t = 0; t < m; t++)
-            for (int i = 0; i < 4; i++) sum[t][i] = vdupq_n_f32(0);
-        for (int at = 0; at < group_size; at += 32, w += 16) {
-            float32x4_t q[8];
-            widen_q4(w, q);
+        uint32x4_t low[4];
+        int32x4_t high[4];
+        for (int t = 0; t < m; t++) {
+            low[t] = vdupq_n_u32(0);
+            high[t] = vdupq_n_s32(0);
+        }
+        for (int at = 0; at < group_size; at += 32, w += 16, x += 64) {
+            uint8x16_t packed = vld1q_u8(w);
+            uint8x16_t even = vandq_u8(packed, mask), odd = vshrq_n_u8(packed, 4);
             for (int t = 0; t < m; t++) {
-                const float *x = a + (size_t)t * K + (size_t)g * group_size + at;
-                for (int i = 0; i < 8; i++)
-                    sum[t][i % 4] = vfmaq_f32(sum[t][i % 4], q[i], vld1q_f32(x + i * 4));
+                const uint8_t *q = x + t * stride;
+                low[t] = vdotq_u32(low[t], even, vld1q_u8(q));
+                low[t] = vdotq_u32(low[t], odd, vld1q_u8(q + 16));
+                high[t] = vdotq_s32(high[t], vreinterpretq_s8_u8(even),
+                                    vreinterpretq_s8_u8(vld1q_u8(q + 32)));
+                high[t] = vdotq_s32(high[t], vreinterpretq_s8_u8(odd),
+                                    vreinterpretq_s8_u8(vld1q_u8(q + 48)));
             }
         }
         for (int t = 0; t < m; t++) {
-            for (int i = 0; i < 4; i++)
-                total[t][i] = vfmaq_n_f32(total[t][i], sum[t][i], scales[g]);
-            shift[t] += biases[g] * xsum[t * groups + g];
+            int32x4_t sum = vaddq_s32(vshlq_n_s32(high[t], 8), vreinterpretq_s32_u32(low[t]));
+            total[t] = vfmaq_n_f32(total[t], vcvtq_f32_s32(sum), scales[g] * steps[t * groups + g]);
+            shift[t] += biases[g] * sums[t * groups + g];
         }
     }
-    for (int t = 0; t < m; t++)
-        c[(size_t)t * N] = shift[t] + vaddvq_f32(vaddq_f32(vaddq_f32(total[t][0], total[t][1]),
-                                                           vaddq_f32(total[t][2], total[t][3])));
+    for (int t = 0; t < m; t++) c[(size_t)t * N] = shift[t] + vaddvq_f32(total[t]);
 }
 
 static void row_scales(const q4_job *j, int n, float *scales, float *biases) {
@@ -371,12 +408,13 @@ static void q4_rows(void *context, size_t chunk) {
         row_scales(j, n, scales, biases);
         const uint8_t *w = (const uint8_t *)(j->W + (size_t)n * (j->K / 8));
         for (int m = 0; m < j->M; m += 4) {
-            const float *a = j->A + (size_t)m * j->K;
-            const float *xsum = j->xsum + (size_t)m * groups;
+            const uint8_t *x = j->fixed + (size_t)m * j->K * 2;
+            const float *steps = j->steps + (size_t)m * groups;
+            const float *sums = j->sums + (size_t)m * groups;
             float *c = j->C + (size_t)m * j->N + n;
             switch (j->M - m) {
 #define DOT(count) \
-    dot_q4(count, a, j->K, xsum, w, scales, biases, groups, j->group_size, c, j->N)
+    dot_q4(count, x, (size_t)j->K * 2, steps, sums, w, scales, biases, groups, j->group_size, c, j->N)
                 case 1: DOT(1); break;
                 case 2: DOT(2); break;
                 case 3: DOT(3); break;
@@ -393,22 +431,33 @@ static void run_q4(q4_job *job, int threaded) {
         fprintf(stderr, "gemm_q4: group size %d is not a multiple of 32\n", job->group_size);
         abort();
     }
-    int unpack = job->M >= Q4_UNPACK_MIN;
-    size_t groups = unpack ? 0 : (size_t)job->M * (job->K / job->group_size);
-    float *xsum = xmalloc(groups * sizeof(float));
-    for (size_t g = 0; g < groups; g++)
-        vDSP_sve(job->A + g * job->group_size, 1, &xsum[g], (vDSP_Length)job->group_size);
-    job->xsum = xsum;
-    size_t work = (size_t)job->M * job->N * job->K;
-    if (!threaded || work <= Q4_THREAD_MIN) job->chunk = job->N;
-    else job->chunk = unpack ? Q4_UNPACK_ROWS : (job->N + 63) / 64;
+    int groups = job->K / job->group_size, unpack = job->M >= Q4_UNPACK_MIN;
+    size_t row = (size_t)groups * 2 * sizeof(float) + (size_t)job->K * 2;
+    float *steps = xmalloc(unpack ? 0 : job->M * row);
+    if (!unpack) {
+        float *sums = steps + (size_t)job->M * groups;
+        uint8_t *fixed = (uint8_t *)(sums + (size_t)job->M * groups);
+        for (int m = 0; m < job->M; m++)
+            to_fixed(job->A + (size_t)m * job->K, groups, job->group_size,
+                     fixed + (size_t)m * job->K * 2, steps + (size_t)m * groups,
+                     sums + (size_t)m * groups);
+        job->steps = steps;
+        job->sums = sums;
+        job->fixed = fixed;
+    }
+    job->chunk = job->N;
+    if (threaded) {
+        int least = Q4_CHUNK_MIN / (job->M * job->K) + 1;
+        int even = unpack ? Q4_UNPACK_ROWS : (job->N + 63) / 64;
+        job->chunk = even > least ? even : least;
+    }
     size_t chunks = (size_t)((job->N + job->chunk - 1) / job->chunk);
     if (chunks > 1) {
         dispatch_apply_f(chunks, DISPATCH_APPLY_AUTO, job, q4_rows);
     } else {
         q4_rows(job, 0);
     }
-    free(xsum);
+    free(steps);
 }
 
 void gemm_q4(int M, int N, int K, const float *A, const uint32_t *W,
