@@ -1,0 +1,33 @@
+import mlx.core as mx
+import numpy as np
+from tiny import build_checkpoint
+
+from colibri_runtime.load import load_model
+
+IDS = [2, 3, 4, 1, 5, 6, 9, 9, 12, 30, 31, 7, 8, 40]
+
+
+def logits(model, chunks) -> np.ndarray:
+    cache = model.make_cache()
+    out = [model(mx.array([chunk]), cache=cache) for chunk in chunks]
+    return np.array(mx.concatenate(out, axis=1).astype(mx.float32))[0]
+
+
+def test_activations_and_caches_keep_checkpoint_dtype(tmp_path):
+    build_checkpoint(tmp_path)
+    model, _ = load_model(tmp_path, expert_budget_bytes=1 << 20, ple_budget_bytes=1 << 16)
+    for chunk in (IDS, IDS[:1]):
+        cache = model.make_cache()
+        assert model(mx.array([chunk]), cache=cache).dtype == mx.bfloat16
+        assert cache[2].keys.dtype == mx.bfloat16
+        assert cache[2].indexer.keys.dtype == mx.bfloat16
+    model.close()
+
+
+def test_decode_matches_prefill(tmp_path):
+    build_checkpoint(tmp_path)
+    model, _ = load_model(tmp_path, expert_budget_bytes=1 << 20, ple_budget_bytes=1 << 16)
+    full = logits(model, [IDS])
+    steps = logits(model, [[token] for token in IDS])
+    np.testing.assert_allclose(steps, full, atol=0.15)
+    model.close()

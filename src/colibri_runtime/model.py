@@ -448,9 +448,8 @@ class StreamedSparseMoeBlock(nn.Module):
                 for slot in slot_map[expert_id]:
                     slot_outputs[slot] = result
             stacked = mx.concatenate(slot_outputs, axis=0)
-            routed = (
-                (stacked * weights.reshape(self.top_k, 1)).sum(0, keepdims=True).reshape(x.shape)
-            )
+            routed = (stacked * weights.reshape(self.top_k, 1)).sum(0, keepdims=True)
+            routed = routed.astype(x.dtype).reshape(x.shape)
             self.store.record_route(self.layer_idx, row_ids)
             self.store.prefetch_predictions(self.layer_idx, unique_ids)
             return routed + shared
@@ -484,7 +483,8 @@ class StreamedSparseMoeBlock(nn.Module):
             axis=0,
         )
         routed = slots.reshape(n_tokens, self.top_k, -1)
-        routed = (routed * weights.reshape(-1, self.top_k)[..., None]).sum(1).reshape(x.shape)
+        routed = (routed * weights.reshape(-1, self.top_k)[..., None]).sum(1)
+        routed = routed.astype(x.dtype).reshape(x.shape)
         self.store.record_route(self.layer_idx, flat_ids.tolist())
         self.store.prefetch_predictions(self.layer_idx, unique_ids)
         return routed + shared
