@@ -16,6 +16,10 @@
 // ---------------------------------------------------------------------------
 // config
 
+#define READ_AHEAD_MAX 32
+#define LOOKAHEAD_RATE 0.1
+#define LOOKAHEAD_ROWS 64
+
 typedef struct {
     int hidden_size, num_layers, num_attn_heads, num_kv_heads, head_dim;
     int64_t vocab_size;
@@ -317,6 +321,13 @@ static int mw_load_i64(int64_t **out, size_t *n, st_index *ix, const char *name,
 // ---------------------------------------------------------------------------
 // model
 
+// an expert stays packed: gate, up and down, each as q4 words, scales, biases
+typedef struct {
+    st_tensor *parts[9];
+    size_t offset[10];
+    int bf16;
+} expert_layout;
+
 typedef struct {
     mweight *w;
     int is_full;
@@ -342,9 +353,27 @@ typedef struct {
     float *k_cache, *v_cache, *idx_keys, *idx_blocks;
     int kv_len, kv_cap;
     float *conv_state, *rec_state, *ple_state;
+    expert_layout experts;
     int64_t prev_ctx[2];
     int has_prev;
 } qlayer;
+
+// an expert being read, nine parts into one block
+typedef struct {
+    uint64_t key;
+    int64_t row;
+    uint8_t *block;
+    io_job jobs[9];
+} expert_read;
+
+static int expert_read_wait(expert_read *r) {
+    int status = 0;
+    for (int j = 0; j < 9; j++) {
+        int rc = io_job_wait(&r->jobs[j]);
+        if (rc) status = rc;
+    }
+    return status;
+}
 
 struct qmodel {
     qcfg cfg;
@@ -360,6 +389,12 @@ struct qmodel {
     cache_t expert_cache, ple_cache;
     double *expert_heat; // [layers, experts] log2 of decayed route counts
     double *route_clock; // [layers] log2 weight of the newest token
+    expert_read *reads[READ_AHEAD_MAX]; // started before their layer asked
+    int n_reads, prefetch;
+    float *guess;      // centered router logits predicted for guess_layer
+    float *guess_bias; // [layers, experts] mean error of past predictions
+    int64_t *guess_seen;
+    int guess_layer;
     uint64_t expert_budget, ple_budget;
     int64_t ple_rows_per_shard;
     qstats stats;
@@ -391,6 +426,14 @@ void model_free(qmodel *m) {
         free(m->mw.items[i]);
     }
     free(m->mw.items);
+    for (int i = 0; i < m->n_reads; i++) {
+        expert_read_wait(m->reads[i]);
+        free(m->reads[i]->block);
+        free(m->reads[i]);
+    }
+    free(m->guess);
+    free(m->guess_bias);
+    free(m->guess_seen);
     free(m->expert_heat);
     free(m->route_clock);
     cache_destroy(&m->expert_cache);
@@ -411,6 +454,8 @@ void model_reset_caches(qmodel *m) {
         if (l->ple_state) memset(l->ple_state, 0, (size_t)((m->cfg.ple_conv_kernel_size - 1) * m->cfg.ngram_size) * (m->cfg.hc_count * m->cfg.hidden_size) * sizeof(float));
     }
 }
+
+void model_set_prefetch(qmodel *m, int experts) { m->prefetch = experts; }
 
 int64_t model_vocab(const qmodel *m) { return m->cfg.vocab_size; }
 int64_t model_eos(const qmodel *m) { return m->cfg.eos_token_id; }
@@ -543,16 +588,9 @@ fail:
     return -1;
 }
 
-// an expert stays packed: gate, up and down, each as q4 words, scales, biases
-typedef struct {
-    st_tensor *parts[9];
-    size_t offset[10];
-    int bf16;
-} expert_layout;
-
 typedef struct {
     uint8_t *block;
-    io_job *jobs; // nine reads still filling the block, or NULL when cached
+    expert_read *read; // still filling the block, or NULL when cached
     int first, count; // span in the token list
     int status;
     double ready;
@@ -586,6 +624,64 @@ static int expert_layout_init(qmodel *m, int layer, expert_layout *e, err_t *err
     return 0;
 }
 
+static uint64_t expert_key(int layer, int64_t expert) {
+    return ((uint64_t)(uint32_t)layer << 32) | (uint32_t)expert;
+}
+
+static expert_read *expert_read_start(qmodel *m, int layer, int64_t expert) {
+    const expert_layout *layout = &m->layers[layer].experts;
+    expert_read *r = xmalloc(sizeof(*r));
+    r->key = expert_key(layer, expert);
+    r->row = expert;
+    r->block = xmalloc(layout->offset[9]);
+    for (int j = 0; j < 9; j++)
+        st_read_rows_async(&m->ix, layout->parts[j], &r->row, 1, r->block + layout->offset[j],
+                           &r->jobs[j]);
+    m->ix.rows_read += 9;
+    m->stats.expert_loads++;
+    m->stats.expert_bytes += layout->offset[9];
+    return r;
+}
+
+static int expert_read_find(const qmodel *m, uint64_t key) {
+    for (int i = 0; i < m->n_reads; i++)
+        if (m->reads[i]->key == key) return i;
+    return -1;
+}
+
+static void expert_read_ahead(qmodel *m, int layer, const int64_t *experts, int count) {
+    for (int i = 0; i < count && m->n_reads < READ_AHEAD_MAX; i++) {
+        uint64_t key = expert_key(layer, experts[i]);
+        if (cache_peek(&m->expert_cache, key) || expert_read_find(m, key) >= 0) continue;
+        m->reads[m->n_reads++] = expert_read_start(m, layer, experts[i]);
+    }
+}
+
+// cache a finished read and free it
+static void expert_read_finish(qmodel *m, expert_read *r, int status) {
+    int layer = (int)(r->key >> 32);
+    if (status || !cache_put(&m->expert_cache, r->key, r->block,
+                             m->layers[layer].experts.offset[9], 0, 0))
+        free(r->block);
+    else
+        cache_rescore(&m->expert_cache, r->key,
+                      m->expert_heat[(size_t)layer * m->cfg.num_experts + r->row]);
+    free(r);
+}
+
+// wrong guesses still go to the cache, once they have been read
+static void expert_reads_harvest(qmodel *m, int layer) {
+    int kept = 0;
+    for (int i = 0; i < m->n_reads; i++) {
+        expert_read *r = m->reads[i];
+        int done = (int)(r->key >> 32) != layer;
+        for (int j = 0; done && j < 9; j++) done = io_job_done(&r->jobs[j]);
+        if (done) expert_read_finish(m, r, expert_read_wait(r));
+        else m->reads[kept++] = r;
+    }
+    m->n_reads = kept;
+}
+
 static void expert_project(const expert_batch *b, const uint8_t *block, int part, int n,
                            int rows, int cols, const float *x, float *y) {
     const size_t *offset = b->layout->offset + part * 3;
@@ -596,11 +692,10 @@ static void expert_project(const expert_batch *b, const uint8_t *block, int part
 static void expert_run(void *context, size_t index) {
     const expert_batch *b = context;
     expert_task *task = &b->tasks[index];
-    for (int j = 0; task->jobs && j < 9; j++) {
-        int status = io_job_wait(&task->jobs[j]);
-        if (status) task->status = status;
+    if (task->read) {
+        task->status = expert_read_wait(task->read);
+        task->ready = now_s();
     }
-    if (task->jobs) task->ready = now_s();
     if (task->status) return;
     int n = task->count, d = b->d, inter = b->inter;
     float *x = xmalloc((size_t)n * (d + 2 * inter) * sizeof(float));
@@ -1156,41 +1251,125 @@ static void route_record(qmodel *m, int layer, const int *experts, int count) {
     for (int i = 0; i < count; i++) {
         double old = heat[experts[i]];
         heat[experts[i]] = now + log2(1.0 + exp2(old - now));
-        cache_rescore(&m->expert_cache, ((uint64_t)(uint32_t)layer << 32) | (uint32_t)experts[i],
-                      heat[experts[i]]);
+        cache_rescore(&m->expert_cache, expert_key(layer, experts[i]), heat[experts[i]]);
     }
+}
+
+static void center(float *x, int n) {
+    float mean;
+    vDSP_meanv(x, 1, &mean, (vDSP_Length)n);
+    for (int i = 0; i < n; i++) x[i] -= mean;
+}
+
+typedef struct {
+    int64_t expert;
+    int votes;
+    float best;
+} route_vote;
+
+static int compare_votes(const void *left, const void *right) {
+    const route_vote *a = left, *b = right;
+    if (a->votes != b->votes) return b->votes - a->votes;
+    return (a->best < b->best) - (a->best > b->best);
+}
+
+// run the next layer's router on this layer's state and start reading the
+// experts it picks. long prompts vote with a sample of their tokens
+static void lookahead_start(qmodel *m, int layer, const float *h, int n) {
+    qcfg *c = &m->cfg;
+    int n_exp = c->num_experts, d = c->hidden_size, hc_dim = c->hc_count * d;
+    m->guess_layer = -1;
+    if (m->prefetch < 1 || layer >= c->n_layers) return;
+    qlayer *l = &m->layers[layer];
+    int step = (n - 1) / LOOKAHEAD_ROWS + 1, rows = (n - 1) / step + 1;
+    float *state = xmalloc((size_t)rows * (d + 3 * hc_dim + c->hc_lowrank) * sizeof(float));
+    float *mixed = state + (size_t)rows * hc_dim;
+    for (int t = 0; t < rows; t++)
+        memcpy(state + (size_t)t * hc_dim, h + (size_t)t * step * hc_dim, (size_t)hc_dim * sizeof(float));
+    gated_residual(state, l->mh_norm, l->mh_down, l->mh_up, NULL, c->hc_count, d, c->hc_lowrank,
+                   rows, mixed, NULL, mixed + (size_t)rows * d);
+    gemm_bf16(rows, n_exp, d, mixed, l->gate->bf16, m->guess);
+    free(state);
+    m->guess_layer = layer;
+    const float *bias = m->guess_bias + (size_t)layer * n_exp;
+    int per_token = m->prefetch < n_exp ? m->prefetch : n_exp;
+    float *scores = xmalloc((size_t)n_exp * sizeof(float));
+    int *top = xmalloc((size_t)per_token * sizeof(int));
+    route_vote *votes = xcalloc((size_t)n_exp, sizeof(*votes));
+    for (int t = 0; t < rows; t++) {
+        float *row = m->guess + (size_t)t * n_exp;
+        center(row, n_exp);
+        kernel_add(row, bias, (size_t)n_exp, scores);
+        kernel_topk_indices(scores, (size_t)n_exp, (size_t)per_token, top);
+        for (int i = 0; i < per_token; i++) {
+            route_vote *v = &votes[top[i]];
+            float score = scores[top[i]];
+            if (!v->votes++ || score > v->best) v->best = score;
+        }
+    }
+    int count = 0;
+    for (int e = 0; e < n_exp; e++) {
+        if (!votes[e].votes) continue;
+        votes[count] = votes[e];
+        votes[count++].expert = e;
+    }
+    qsort(votes, (size_t)count, sizeof(*votes), compare_votes);
+    for (int i = 0; i < count; i++) expert_read_ahead(m, layer, &votes[i].expert, 1);
+    free(votes);
+    free(top);
+    free(scores);
+}
+
+// move the bias toward the error of the last guess
+static void lookahead_learn(qmodel *m, int layer, const float *logits, int n) {
+    if (m->guess_layer != layer) return;
+    size_t n_exp = (size_t)m->cfg.num_experts;
+    int step = (n - 1) / LOOKAHEAD_ROWS + 1, rows = (n - 1) / step + 1;
+    double seen = (double)(m->guess_seen[layer] += rows);
+    double rate = fmax(1 - pow(1 - LOOKAHEAD_RATE, rows), rows / seen);
+    float *row = xmalloc(n_exp * 2 * sizeof(float)), *drift = row + n_exp;
+    memset(drift, 0, n_exp * sizeof(float));
+    for (int t = 0; t < rows; t++) {
+        memcpy(row, logits + (size_t)t * step * n_exp, n_exp * sizeof(float));
+        center(row, (int)n_exp);
+        for (size_t e = 0; e < n_exp; e++) drift[e] += row[e] - m->guess[(size_t)t * n_exp + e];
+    }
+    float *bias = m->guess_bias + (size_t)layer * n_exp;
+    for (size_t e = 0; e < n_exp; e++) bias[e] += (float)rate * (drift[e] / rows - bias[e]);
+    free(row);
 }
 
 // run a batch of experts in parallel, cached ones first so they compute while
 // the others are read, and add their weighted outputs to out
-static int experts_forward(qmodel *m, int layer, const expert_layout *layout, const int64_t *ids,
-                           int count, const int *ends, int first, int last, const int *tokens,
-                           const float *share, const float *x, float *out, err_t *err) {
+static int experts_forward(qmodel *m, int layer, const int64_t *ids, int count, const int *ends,
+                           int first, int last, const int *tokens, const float *share,
+                           const float *x, float *out, int rest, const float *h, int n,
+                           err_t *err) {
     int d = m->cfg.hidden_size;
-    size_t bytes = layout->offset[9];
     expert_task tasks[EXPERT_BATCH];
-    uint64_t keys[EXPERT_BATCH];
-    io_job *jobs = xcalloc((size_t)count * 9, sizeof(io_job));
     float *results = xmalloc((size_t)(last - first) * d * sizeof(float));
     int cached = 0, loading = 0, status = 0;
     double started = now_s();
     for (int i = 0; i < count; i++) {
-        uint64_t key = ((uint64_t)(uint32_t)layer << 32) | (uint32_t)ids[i];
+        uint64_t key = expert_key(layer, ids[i]);
         uint8_t *block = cache_get(&m->expert_cache, key);
         int at = block ? cached++ : count - ++loading;
         int begin = i ? ends[ids[i - 1]] : first;
-        keys[at] = key;
         tasks[at] = (expert_task){.block = block, .first = begin, .count = ends[ids[i]] - begin};
         if (block) continue;
-        tasks[at].block = xmalloc(bytes);
-        tasks[at].jobs = &jobs[at * 9];
-        for (int j = 0; j < 9; j++) {
-            st_read_rows_async(&m->ix, layout->parts[j], &ids[i], 1,
-                               tasks[at].block + layout->offset[j], &tasks[at].jobs[j]);
+        int found = expert_read_find(m, key);
+        if (found < 0) {
+            tasks[at].read = expert_read_start(m, layer, ids[i]);
+        } else {
+            tasks[at].read = m->reads[found];
+            m->reads[found] = m->reads[--m->n_reads];
         }
+        tasks[at].block = tasks[at].read->block;
     }
-    expert_batch batch = {.layout = layout, .tasks = tasks, .tokens = tokens, .x = x,
-                          .out = results, .first = first, .d = d,
+    if (rest) expert_read_ahead(m, layer, ids + count, rest);
+    else lookahead_start(m, layer + 1, h, n);
+    expert_batch batch = {.layout = &m->layers[layer].experts, .tasks = tasks, .tokens = tokens,
+                          .x = x, .out = results, .first = first, .d = d,
                           .inter = m->cfg.moe_intermediate_size, .group_size = m->cfg.group_size};
     dispatch_apply_f((size_t)count, DISPATCH_APPLY_AUTO, &batch, expert_run);
     double ready = started;
@@ -1207,24 +1386,14 @@ static int experts_forward(qmodel *m, int layer, const expert_layout *layout, co
         float *y = out + (size_t)tokens[i] * d;
         for (int j = 0; j < d; j++) y[j] += share[i] * result[j];
     }
-    for (int i = cached; i < count; i++) {
-        if (status || !cache_put(&m->expert_cache, keys[i], tasks[i].block, bytes, 0, 0))
-            free(tasks[i].block);
-        else
-            cache_rescore(&m->expert_cache, keys[i],
-                          m->expert_heat[(size_t)layer * m->cfg.num_experts + (uint32_t)keys[i]]);
-    }
-    m->ix.rows_read += (uint64_t)loading * 9;
-    m->stats.expert_loads += (uint64_t)loading;
-    m->stats.expert_bytes += (uint64_t)loading * bytes;
+    for (int i = cached; i < count; i++) expert_read_finish(m, tasks[i].read, tasks[i].status);
     m->stats.expert_wait_seconds += ready - started;
-    free(jobs);
     free(results);
     return status;
 }
 
-// moe. x: [n, d]; out: [n, d]
-static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
+// moe. x: [n, d]; h: [n, hc*d] state behind x; out: [n, d]
+static int moe_forward(qmodel *m, qlayer *l, const float *x, const float *h, int n, float *out,
                        float *scratch, err_t *err) {
     qcfg *c = &m->cfg;
     int d = c->hidden_size;
@@ -1241,6 +1410,7 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
     float *share = logits + (size_t)n * n_exp; // weight of each listed token
     float *sh = share + (size_t)n * topk;
     float *sh_out = sh + (size_t)n * moe_inter;
+    int layer = (int)(l - m->layers);
     gemm_bf16(n, n_exp, d, x, l->gate->bf16, logits);
     for (int t = 0; t < n; t++) {
         kernel_topk_indices(logits + (size_t)t * n_exp, (size_t)n_exp, (size_t)topk,
@@ -1259,12 +1429,10 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
             sum += e;
         }
         for (int s = 0; s < topk; s++) weights[(size_t)t * topk + s] /= sum;
-        route_record(m, (int)(l - m->layers), idx + (size_t)t * topk, topk);
+        route_record(m, layer, idx + (size_t)t * topk, topk);
     }
     memset(out, 0, (size_t)n * d * sizeof(float));
-    int layer = (int)(l - m->layers);
-    expert_layout layout;
-    if (expert_layout_init(m, layer, &layout, err) != 0) return -1;
+    lookahead_learn(m, layer, logits, n);
     // group the token list by expert
     int *start = xcalloc((size_t)n_exp + 1, sizeof(int));
     for (int i = 0; i < n * topk; i++) start[idx[i] + 1]++;
@@ -1282,11 +1450,12 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
     for (int from = 0, first = 0; !status && from < nunique; from += EXPERT_BATCH) {
         int count = nunique - from < EXPERT_BATCH ? nunique - from : EXPERT_BATCH;
         int last = start[unique[from + count - 1]];
-        status = experts_forward(m, layer, &layout, unique + from, count, start, first, last,
-                                 tok_ids, share, x, out, err);
+        status = experts_forward(m, layer, unique + from, count, start, first, last, tok_ids,
+                                 share, x, out, nunique - from - count, h, n, err);
         first = last;
     }
     free(start);
+    expert_reads_harvest(m, layer + 1);
     if (status) return -1;
     // shared expert
     {
@@ -1589,7 +1758,7 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
         
         gated_residual(h, l->mh_norm, l->mh_down, l->mh_up, l->mh_inject, hc, d,
                        c->hc_lowrank, (int)n, mixed, inject, fn_scratch);
-        if (moe_forward(m, l, mixed, (int)n, attn_out, fn_scratch, err) != 0) goto out;
+        if (moe_forward(m, l, mixed, h, (int)n, attn_out, fn_scratch, err) != 0) goto out;
         if (dump_dir) {
             char path[1024];
             snprintf(path, sizeof(path), "%s/moe_%02d_n%zu.bin", dump_dir, i, n);
@@ -1689,6 +1858,11 @@ qmodel *model_load(const char *dir, int io_workers, uint64_t expert_budget,
     cache_init(&m->expert_cache, expert_budget, CACHE_POLICY_SCORE, 0);
     cache_init(&m->ple_cache, ple_budget, CACHE_POLICY_LRU, 0);
     m->expert_cache.free_value = free;
+    m->prefetch = 6;
+    m->guess = xmalloc((size_t)LOOKAHEAD_ROWS * c->num_experts * sizeof(float));
+    m->guess_layer = -1;
+    m->guess_bias = xcalloc((size_t)c->n_layers * c->num_experts, sizeof(float));
+    m->guess_seen = xcalloc((size_t)c->n_layers, sizeof(int64_t));
     m->route_clock = xcalloc((size_t)c->n_layers, sizeof(double));
     m->expert_heat = xmalloc((size_t)c->n_layers * c->num_experts * sizeof(double));
     for (size_t i = 0; i < (size_t)c->n_layers * c->num_experts; i++) m->expert_heat[i] = -INFINITY;
@@ -1804,6 +1978,7 @@ qmodel *model_load(const char *dir, int io_workers, uint64_t expert_budget,
         l->sh_d = mw_find(&m->mw, qn);
         snprintf(qn, sizeof(qn), "model.layers.%d.mlp.shared_expert_gate.weight", i);
         l->sh_gate = mw_find(&m->mw, qn);
+        if (expert_layout_init(m, i, &l->experts, err) != 0) goto fail;
         // hyper connections
         snprintf(nm, sizeof(nm), "model.layers.%d.attn_hyper_connection.hc_norm.weight", i);
         if (mw_load_f32(&l->ah_norm, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;

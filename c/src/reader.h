@@ -40,6 +40,9 @@ void io_pool_submit(io_pool *p, io_job *job);
 // block until the job is done; returns status.
 int io_job_wait(io_job *job);
 
+// whether the job has finished, without blocking
+int io_job_done(io_job *job);
+
 // wait for all in-flight jobs, stop workers, join.
 void io_pool_destroy(io_pool *p);
 

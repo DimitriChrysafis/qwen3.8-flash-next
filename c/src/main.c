@@ -47,7 +47,7 @@ static void usage(const char *prog) {
             "  --expert-budget-gib  expert cache budget (default 8)\n"
             "  --ple-budget-gib     ple cache budget (default 1)\n"
             "  --io-workers N       disk read threads (default 12)\n"
-            "  --expert-prefetch N  experts to prefetch (default 2)\n"
+            "  --expert-prefetch N  experts to read ahead per token (default 6)\n"
             "  --ple-prefetch N     ple rows to prefetch (default 8)\n",
             prog);
 }
@@ -62,7 +62,7 @@ static int parse_cli(int argc, char **argv, cli_opts *o) {
     o->io_workers = 12;
     o->expert_budget_gib = 8.0;
     o->ple_budget_gib = 1.0;
-    o->expert_prefetch = 2;
+    o->expert_prefetch = 6;
     o->ple_prefetch = 8;
     static const struct option longopts[] = {
         {"model", required_argument, NULL, 'm'},
@@ -268,6 +268,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "model_load failed: %s\n", err.msg);
         return 1;
     }
+    model_set_prefetch(m, o.expert_prefetch);
     double load_seconds = now_s() - t0;
     int64_t vocab = model_vocab(m);
     int64_t eos = model_eos(m);

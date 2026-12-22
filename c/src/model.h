@@ -34,6 +34,9 @@ void model_free(qmodel *m);
 int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
                   size_t keep, float *logits, err_t *err);
 
+// experts to read ahead per token from the next layer's router; 0 turns it off
+void model_set_prefetch(qmodel *m, int experts);
+
 // reset kv and state caches (fresh context)
 void model_reset_caches(qmodel *m);
 
