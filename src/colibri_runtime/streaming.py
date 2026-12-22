@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, wait
+from concurrent.futures import Future
 from dataclasses import asdict, dataclass
 from operator import index as to_index
 from typing import Any
@@ -14,10 +14,13 @@ import mlx.nn as nn
 import numpy as np
 
 from .expert_cache import ExpertCache
-from .storage import SafeTensorIndex
+from .storage import MLX_DTYPES, SafeTensorIndex, Segment
 
 ExpertKey = tuple[int, int]
 RowKey = tuple[int, int]
+
+HOT_ROUTES = 4
+LOAD_CHUNK = 32
 
 
 def _to_mlx(value: Any, dtype_name: str, stream: Any = None) -> Any:
@@ -45,31 +48,89 @@ class StreamStats:
     unique_rows: int = 0
 
 
-@dataclass(slots=True)
-class LinearSlice:
-    weight: mx.array
-    scales: mx.array | None = None
-    biases: mx.array | None = None
-    group_size: int = 64
-    bits: int = 4
+class ExpertSlab:
+    def __init__(
+        self,
+        index: SafeTensorIndex,
+        num_layers: int,
+        slots: int,
+        group_size: int,
+        bits: int,
+    ) -> None:
+        self.index = index
+        self.slots = slots
+        self.group_size = group_size
+        self.bits = bits
+        self._inner: dict[str, mx.array] = {}
+        self._outer: dict[str, mx.array] = {}
+        buffers: list[mx.array] = []
+        groups: list[list[Segment]] = [[] for _ in range(num_layers)]
+        for suffix in ("weight", "scales", "biases"):
+            for projections, tensors in ((("gate", "up"), self._inner), (("down",), self._outer)):
+                info = index.tensors.get(expert_tensor(0, projections[0], suffix))
+                if info is None:
+                    continue
+                shape = (slots * len(projections), *info.shape[1:])
+                tensors[suffix] = mx.zeros(shape, dtype=MLX_DTYPES[info.dtype])
+                for layer, group in enumerate(groups):
+                    group.extend(
+                        index.segment(
+                            expert_tensor(layer, projection, suffix),
+                            len(buffers),
+                            position * info.row_bytes,
+                            len(projections) * info.row_bytes,
+                        )
+                        for position, projection in enumerate(projections)
+                    )
+                buffers.append(tensors[suffix])
+        mx.eval(buffers)
+        self.pool = index.open_pool(buffers, groups)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        if self.scales is None:
-            return x @ self.weight.T
-        return mx.quantized_matmul(
-            x, self.weight, self.scales, self.biases, group_size=self.group_size, bits=self.bits
+    def _linear(self, x: mx.array, tensors: dict[str, mx.array], ids: mx.array) -> mx.array:
+        if "scales" not in tensors:
+            return mx.gather_mm(x, tensors["weight"].swapaxes(-1, -2), rhs_indices=ids)
+        return mx.gather_qmm(
+            x,
+            tensors["weight"],
+            tensors["scales"],
+            tensors.get("biases"),
+            rhs_indices=ids,
+            transpose=True,
+            group_size=self.group_size,
+            bits=self.bits,
         )
+
+    def __call__(self, x: mx.array, slots: Sequence[int]) -> mx.array:
+        ids = mx.array(slots, dtype=mx.uint32)
+        gate, up = self._linear(x[None], self._inner, mx.stack([ids * 2, ids * 2 + 1]))
+        return self._linear(nn.silu(gate) * up, self._outer, ids).astype(x.dtype)
 
 
 @dataclass(slots=True)
 class ExpertSlice:
-    gate: LinearSlice
-    up: LinearSlice
-    down: LinearSlice
+    slab: ExpertSlab
+    slot: int
     nbytes: int
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.down(nn.silu(self.gate(x)) * self.up(x))
+        return self.slab(x[None], [self.slot])[0]
+
+
+@dataclass(slots=True)
+class ExpertLoad:
+    ticket: Any
+    slots: dict[ExpertKey, int]
+    prefetch: bool
+
+    def done(self) -> bool:
+        return self.ticket.done()
+
+    def result(self) -> None:
+        self.ticket.result()
+
+
+def expert_tensor(layer: int, projection: str, suffix: str) -> str:
+    return f"model.layers.{layer}.mlp.switch_mlp.{projection}_proj.{suffix}"
 
 
 class ExpertStore:
@@ -95,75 +156,68 @@ class ExpertStore:
         self.cache = ExpertCache(max_bytes=budget_bytes, policy=policy, partitions=num_layers)
         self.num_layers = num_layers
         self.num_experts = num_experts
-        self.group_size = group_size
-        self.bits = bits
         self.prefetch_count = max(0, prefetch)
         self.stats = StreamStats()
-        self._futures: dict[tuple[int, int], Future] = {}
-        self._future_prefetch: set[tuple[int, int]] = set()
-        self._prefetched_ready: set[tuple[int, int]] = set()
-        self._lock = threading.RLock()
+        self._futures: dict[ExpertKey, ExpertLoad] = {}
+        self._future_prefetch: set[ExpertKey] = set()
+        self._prefetched_ready: set[ExpertKey] = set()
         self._freq: defaultdict[int, Counter] = defaultdict(Counter)
-        self._recent: defaultdict[int, deque] = defaultdict(lambda: deque(maxlen=8))
-        self._transitions: defaultdict[tuple[int, int], Counter] = defaultdict(Counter)
+        self._recent: dict[int, tuple[int, ...]] = {}
+        self._transitions: defaultdict[ExpertKey, Counter] = defaultdict(Counter)
         self._pinned = {self._validate_key(layer, expert) for layer, expert in pinned}
         self._closed = False
-        self._mlx_stream = mx.default_stream(mx.default_device())
-        self._detect_layout()
-        self._expert_bytes = max(self._layer_expert_bytes(layer) for layer in range(num_layers))
-        if self._expert_bytes < 1:
-            raise ValueError("expert tensors must contain at least one byte per expert")
-        if budget_bytes < self._expert_bytes:
+        self._expert_bytes = self._detect_layout()
+        slots = min(budget_bytes // self._expert_bytes, num_layers * num_experts)
+        if slots < 1:
             raise ValueError("budget_bytes must hold at least one expert")
-        cache_slots = budget_bytes // self._expert_bytes
-        workers = getattr(index.executor, "_max_workers", 1)
-        self._max_speculative = min(cache_slots, max(workers * 2, self.prefetch_count * num_layers))
-        self.io_window = max(1, min(workers, cache_slots))
+        self.slab = ExpertSlab(index, num_layers, slots, group_size, bits)
+        self._free = list(range(slots - 1, -1, -1))
+        self._fresh: set[ExpertKey] = set()
+        self._needed: set[ExpertKey] = set()
+        self._busy: set[ExpertKey] = set()
+        self._pending: list[mx.array] = []
+        self._max_speculative = min(slots, max(index.workers * 2, self.prefetch_count * num_layers))
 
-    def _base(self, layer: int) -> str:
-        return f"model.layers.{layer}.mlp.switch_mlp"
+    def _detect_layout(self) -> int:
+        def row(name: str) -> tuple[str, tuple[int, ...]] | None:
+            info = self.index.tensors.get(name)
+            if info is None:
+                return None
+            if not info.shape or info.shape[0] != self.num_experts:
+                count = info.shape[0] if info.shape else 0
+                raise ValueError(f"expert count {count} != config {self.num_experts} for {name}")
+            return info.dtype, info.shape[1:]
 
-    def _name(self, layer: int, proj: str, suffix: str) -> str:
-        return f"{self._base(layer)}.{proj}_proj.{suffix}"
-
-    def _detect_layout(self) -> None:
+        first = None
         for layer in range(self.num_layers):
-            required = [
-                self._name(layer, projection, "weight") for projection in ("gate", "up", "down")
-            ]
-            missing = [name for name in required if name not in self.index.tensors]
-            if missing:
-                raise KeyError(f"streamed expert tensors missing: {missing}")
-            for name in required:
-                shape = self.index.tensors[name].shape
-                if not shape or shape[0] != self.num_experts:
-                    count = shape[0] if shape else 0
-                    raise ValueError(
-                        f"expert count {count} != config {self.num_experts} for {name}"
-                    )
+            layout = {
+                (projection, suffix): row(expert_tensor(layer, projection, suffix))
+                for projection in ("gate", "up", "down")
+                for suffix in ("weight", "scales", "biases")
+            }
             for projection in ("gate", "up", "down"):
-                scales = self.index.tensors.get(self._name(layer, projection, "scales"))
-                biases = self.index.tensors.get(self._name(layer, projection, "biases"))
-                if biases is not None and scales is None:
+                if layout[projection, "weight"] is None:
+                    raise KeyError(
+                        f"streamed expert tensor missing: "
+                        f"{expert_tensor(layer, projection, 'weight')}"
+                    )
+                if layout[projection, "biases"] and not layout[projection, "scales"]:
                     raise ValueError(
                         f"expert biases require scales for layer {layer}, {projection}"
                     )
-                for suffix, tensor in (("scales", scales), ("biases", biases)):
-                    if tensor is not None and (
-                        not tensor.shape or tensor.shape[0] != self.num_experts
-                    ):
-                        raise ValueError(
-                            f"expert {suffix} row count does not match config for "
-                            f"layer {layer}, {projection}"
-                        )
-
-    def _layer_expert_bytes(self, layer: int) -> int:
-        return sum(
-            self.index.tensors[self._name(layer, projection, suffix)].row_bytes
-            for projection in ("gate", "up", "down")
-            for suffix in ("weight", "scales", "biases")
-            if self._name(layer, projection, suffix) in self.index.tensors
+            if any(layout["gate", s] != layout["up", s] for s in ("weight", "scales", "biases")):
+                raise ValueError(f"gate and up experts differ in layout for layer {layer}")
+            first = first or layout
+            if layout != first:
+                raise ValueError(f"expert layout of layer {layer} differs from layer 0")
+        nbytes = sum(
+            self.index.tensors[expert_tensor(0, *key)].row_bytes
+            for key, value in first.items()
+            if value is not None
         )
+        if nbytes < 1:
+            raise ValueError("expert tensors must contain at least one byte per expert")
+        return nbytes
 
     def _validate_key(self, layer: int, expert: int) -> ExpertKey:
         if isinstance(layer, bool) or isinstance(expert, bool):
@@ -182,299 +236,158 @@ class ExpertStore:
         if self._closed:
             raise RuntimeError("expert store is closed")
 
-    def _read_linear_many(
-        self, layer: int, experts: tuple[int, ...], proj: str
-    ) -> tuple[list[LinearSlice], int]:
-        weight_name = self._name(layer, proj, "weight")
-        weight_dtype = self.index.tensors[weight_name].dtype
-        weights = self.index.read_rows_numpy(weight_name, experts)
-        row_bytes = self.index.tensors[weight_name].row_bytes
-        scales_name = self._name(layer, proj, "scales")
-        biases_name = self._name(layer, proj, "biases")
-        if scales_name not in self.index.tensors:
-            return [
-                LinearSlice(_to_mlx(weights[i], weight_dtype, self._mlx_stream))
-                for i in range(len(experts))
-            ], row_bytes
-        scales_dtype = self.index.tensors[scales_name].dtype
-        scales = self.index.read_rows_numpy(scales_name, experts)
-        has_biases = biases_name in self.index.tensors
-        biases = self.index.read_rows_numpy(biases_name, experts) if has_biases else None
-        biases_dtype = self.index.tensors[biases_name].dtype if has_biases else ""
-        row_bytes += self.index.tensors[scales_name].row_bytes
-        if biases is not None:
-            row_bytes += self.index.tensors[biases_name].row_bytes
-        return [
-            LinearSlice(
-                _to_mlx(weights[i], weight_dtype, self._mlx_stream),
-                _to_mlx(scales[i], scales_dtype, self._mlx_stream),
-                None if biases is None else _to_mlx(biases[i], biases_dtype, self._mlx_stream),
-                self.group_size,
-                self.bits,
-            )
-            for i in range(len(experts))
-        ], row_bytes
+    def _take_slot(self, prefetch: bool) -> int | None:
+        if self._free:
+            return self._free.pop()
+        victim = self.cache.evict(self._needed | self._busy)
+        if victim is None and self._busy and not prefetch:
+            self.fence()
+            victim = self.cache.evict(self._needed)
+        if victim is None:
+            return None
+        key, value = victim
+        if key in self._prefetched_ready:
+            self._prefetched_ready.discard(key)
+            self.stats.prefetch_wasted += 1
+        return value.slot
 
-    def _load_many(self, layer: int, experts: tuple[int, ...]) -> dict[ExpertKey, ExpertSlice]:
-        t0 = time.perf_counter()
-        gates, ng = self._read_linear_many(layer, experts, "gate")
-        ups, nu = self._read_linear_many(layer, experts, "up")
-        downs, nd = self._read_linear_many(layer, experts, "down")
-        nbytes = ng + nu + nd
-        values = {
-            (layer, expert): ExpertSlice(gates[i], ups[i], downs[i], nbytes)
-            for i, expert in enumerate(experts)
-        }
-        with self._lock:
-            self.stats.loads += len(experts)
-            self.stats.loaded_bytes += len(experts) * nbytes
-            self.stats.load_seconds += time.perf_counter() - t0
-        return values
+    def fence(self) -> None:
+        if self._pending:
+            mx.eval(self._pending)
+            self._pending.clear()
+        self._busy.clear()
+
+    def hold(self, layer: int, experts: Iterable[int], results: Iterable[mx.array]) -> None:
+        keys = [(layer, expert) for expert in experts]
+        self._busy.update(keys)
+        self._needed.difference_update(keys)
+        self._pending.extend(results)
 
     def request_many(
         self, layer: int, experts: Iterable[int], prefetch: bool = False
-    ) -> dict[ExpertKey, Future]:
+    ) -> dict[ExpertKey, ExpertLoad]:
         self._ensure_open()
-        layer = self._validate_key(layer, 0)[0]
-        expert_ids = tuple(
-            dict.fromkeys(self._validate_key(layer, expert)[1] for expert in experts)
-        )
-        keys = [(layer, expert) for expert in expert_ids]
-        with self._lock:
-            available = self._max_speculative - len(self._future_prefetch) if prefetch else None
-            missing = []
-            for key in keys:
-                if self.cache.peek(key) is None and key not in self._futures:
-                    if available is not None and len(missing) >= max(0, available):
-                        break
-                    missing.append(key)
-            if not missing:
-                return {}
-            ids = tuple(expert for _, expert in missing)
-            group_future = self.index.executor.submit(self._load_many, layer, ids)
-            children = {}
-            for key in missing:
-                child = Future()
-                self._futures[key] = child
-                children[key] = child
-            if prefetch:
-                self._future_prefetch.update(missing)
-                self.stats.prefetch_submitted += len(missing)
+        keys = dict.fromkeys(self._validate_key(layer, expert) for expert in experts)
+        limit = self._max_speculative - len(self._future_prefetch) if prefetch else len(keys)
+        slots: dict[ExpertKey, int] = {}
+        for key in keys:
+            if key in self._futures or self.cache.peek(key) is not None:
+                continue
+            slot = self._take_slot(prefetch) if len(slots) < limit else None
+            if slot is None:
+                break
+            slots[key] = slot
+        if not slots:
+            return {}
+        rows = [expert for _, expert in slots]
+        ticket = self.slab.pool.load(layer, rows, list(slots.values()), prefetch)
+        load = ExpertLoad(ticket, slots, prefetch)
+        for key in slots:
+            self._futures[key] = load
+        if prefetch:
+            self._future_prefetch.update(slots)
+            self.stats.prefetch_submitted += len(slots)
+        return dict.fromkeys(slots, load)
 
-        def finish(future):
-            try:
-                values = future.result()
-                for key, value in values.items():
-                    child = children[key]
-                    if not child.done():
-                        child.set_result(value)
-            except Exception as error:
-                for child in children.values():
-                    if not child.done():
-                        child.set_exception(error)
-
-        group_future.add_done_callback(finish)
-        return children
-
-    def request(self, layer: int, expert: int, prefetch: bool = False) -> Future | None:
+    def request(self, layer: int, expert: int, prefetch: bool = False) -> ExpertLoad | None:
         self._ensure_open()
         key = self._validate_key(layer, expert)
-        if self.cache.peek(key) is not None:
-            return None
-        with self._lock:
-            existing = self._futures.get(key)
-        if existing is not None:
-            return existing
-        child = self.request_many(layer, [expert], prefetch).get(key)
-        if child is not None:
-            return child
-        with self._lock:
-            return self._futures.get(key)
+        return self._futures.get(key) or self.request_many(layer, [expert], prefetch).get(key)
 
     def prepare(self, layer: int, experts: Iterable[int]) -> None:
         self._ensure_open()
-        layer = self._validate_key(layer, 0)[0]
+        experts = list(dict.fromkeys(experts))
+        self._needed = {self._validate_key(layer, expert) for expert in experts}
         self._harvest_prefetches()
-        ordered = list(dict.fromkeys(self._validate_key(layer, expert)[1] for expert in experts))
-        with self._lock:
-            missing = [
-                expert
-                for expert in ordered
-                if self.cache.peek((layer, expert)) is None and (layer, expert) not in self._futures
-            ]
-        if not missing:
-            return
-        missing.sort()
-        workers = getattr(self.index.executor, "_max_workers", 1)
-        if len(missing) <= 16:
-            runs: list[list[int]] = [[missing[0]]]
-            for expert in missing[1:]:
-                if expert == runs[-1][-1] + 1:
-                    runs[-1].append(expert)
-                else:
-                    runs.append([expert])
-            for run in runs:
-                self.request_many(layer, run)
-        else:
-            chunk = max(1, min(32, (len(missing) + workers - 1) // workers))
-            for start in range(0, len(missing), chunk):
-                self.request_many(layer, missing[start : start + chunk])
+        missing = sorted(e for e in experts if self.cache.peek((layer, e)) is None)
+        for start in range(0, len(missing), LOAD_CHUNK):
+            self.request_many(layer, missing[start : start + LOAD_CHUNK])
 
-    def _materialize(self, layer: int, value: ExpertSlice) -> ExpertSlice:
-        for proj, name in ((value.gate, "gate"), (value.up, "up"), (value.down, "down")):
-            proj.weight = _to_mlx(
-                proj.weight, self.index.tensors[self._name(layer, name, "weight")].dtype
-            )
-            if proj.scales is not None:
-                proj.scales = _to_mlx(
-                    proj.scales, self.index.tensors[self._name(layer, name, "scales")].dtype
-                )
-            if proj.biases is not None:
-                proj.biases = _to_mlx(
-                    proj.biases, self.index.tensors[self._name(layer, name, "biases")].dtype
-                )
-        return value
+    def _finish(self, load: ExpertLoad) -> None:
+        started = time.perf_counter()
+        try:
+            load.result()
+        except Exception:
+            for key, slot in load.slots.items():
+                if self._futures.pop(key, None) is not None:
+                    self._free.append(slot)
+                self._future_prefetch.discard(key)
+            raise
+        self.stats.wait_seconds += time.perf_counter() - started
+        self.stats.loads += len(load.slots)
+        self.stats.loaded_bytes += len(load.slots) * self._expert_bytes
+        for key, slot in load.slots.items():
+            if self._futures.pop(key, None) is None:
+                continue
+            value = ExpertSlice(self.slab, slot, self._expert_bytes)
+            hot = self._freq[key[0]][key[1]] >= HOT_ROUTES
+            self.cache.put(key, value, value.nbytes, pin=key in self._pinned, hot=hot)
+            if load.prefetch:
+                self._future_prefetch.discard(key)
+                self._prefetched_ready.add(key)
+            else:
+                self._fresh.add(key)
 
     def _harvest_prefetches(self) -> None:
-        with self._lock:
-            completed = [
-                (key, self._futures[key])
-                for key in self._future_prefetch
-                if self._futures[key].done()
-            ]
-        for key, future in completed:
-            layer, expert = key
-            try:
-                value = self._materialize(layer, future.result())
-            except Exception:
-                with self._lock:
-                    if self._futures.get(key) is future:
-                        self._futures.pop(key, None)
-                        self._future_prefetch.discard(key)
-                    self.stats.prefetch_wasted += 1
-                continue
-            with self._lock:
-                if self._closed or self._futures.get(key) is not future:
-                    continue
-                hot = self._freq[layer][expert] >= 4
-            inserted = self.cache.put(key, value, value.nbytes, pin=key in self._pinned, hot=hot)
-            with self._lock:
-                if self._futures.get(key) is not future:
-                    continue
-                self._futures.pop(key, None)
-                self._future_prefetch.discard(key)
-                if inserted:
-                    self._prefetched_ready.add(key)
-                else:
-                    self.stats.prefetch_wasted += 1
-        with self._lock:
-            stale = [key for key in self._prefetched_ready if self.cache.peek(key) is None]
-            self._prefetched_ready.difference_update(stale)
-            self.stats.prefetch_wasted += len(stale)
+        loads = {id(self._futures[key]): self._futures[key] for key in self._future_prefetch}
+        for load in loads.values():
+            if load.done():
+                try:
+                    self._finish(load)
+                except OSError:
+                    self.stats.prefetch_wasted += len(load.slots)
 
     def get(self, layer: int, expert: int) -> ExpertSlice:
         self._ensure_open()
         key = self._validate_key(layer, expert)
-        layer, expert = key
-        value = self.cache.get(key)
-        if value is not None:
-            with self._lock:
-                if key in self._prefetched_ready:
-                    self._prefetched_ready.discard(key)
-                    self.stats.prefetch_hits += 1
-            return value
-        with self._lock:
-            future = self._futures.get(key)
-        if future is None:
-            future = self.request(*key)
-        if future is None:
-            value = self.cache.get(key)
-            if value is None:
-                raise RuntimeError(f"expert request disappeared for layer={layer}, expert={expert}")
-            return value
-        wait_started = time.perf_counter()
-        try:
-            value = future.result()
-        except Exception:
-            with self._lock:
-                if self._futures.get(key) is future:
-                    self._futures.pop(key, None)
-                    self._future_prefetch.discard(key)
-            raise
-        waited = time.perf_counter() - wait_started
-        with self._lock:
-            self.stats.wait_seconds += waited
-        try:
-            value = self._materialize(layer, value)
-        except Exception:
-            with self._lock:
-                if self._futures.get(key) is future:
-                    self._futures.pop(key, None)
-                    self._future_prefetch.discard(key)
-            raise
-        with self._lock:
-            if self._futures.get(key) is not future:
-                cached = self.cache.get(key)
-                return value if cached is None else cached
-            self._futures.pop(key, None)
-            was_prefetch = key in self._future_prefetch
-            self._future_prefetch.discard(key)
-            if was_prefetch:
-                self.stats.prefetch_hits += 1
-        with self._lock:
-            count = self._freq[layer][expert]
-        self.cache.put(key, value, value.nbytes, pin=key in self._pinned, hot=count >= 4)
-        return value
+        if self.cache.peek(key) is None:
+            load = self.request(*key)
+            if load is None:
+                raise RuntimeError(f"no free slot for layer={layer}, expert={expert}")
+            self._finish(load)
+        if key in self._prefetched_ready:
+            self._prefetched_ready.discard(key)
+            self.stats.prefetch_hits += 1
+        if key in self._fresh:
+            self._fresh.discard(key)
+            self.cache.stats.misses += 1
+            return self.cache.peek(key)
+        return self.cache.get(key)
 
     def on_block_enter(self, layer: int, x: mx.array) -> None:
         return None
 
-    def iter_ready(self, layer: int, experts: Sequence[int]) -> Iterator[tuple[int, ExpertSlice]]:
+    def iter_ready(
+        self, layer: int, experts: Sequence[int], merge: bool = False
+    ) -> Iterator[tuple[list[int], list[int]]]:
         self._ensure_open()
-        ready: list[int] = []
-        pending: dict[Future, list[int]] = {}
-        unrequested: list[int] = []
-        with self._lock:
-            for expert_id in experts:
-                key = (layer, expert_id)
-                if self.cache.peek(key) is not None:
-                    ready.append(expert_id)
-                    continue
-                fut = self._futures.get(key)
-                if fut is None:
-                    unrequested.append(expert_id)
-                elif fut.done():
-                    ready.append(expert_id)
-                else:
-                    pending.setdefault(fut, []).append(expert_id)
-        for expert_id in ready:
-            yield expert_id, self.get(layer, expert_id)
-        while pending:
-            wait_started = time.perf_counter()
-            done, _ = wait(pending, return_when=FIRST_COMPLETED)
-            waited = time.perf_counter() - wait_started
-            with self._lock:
-                self.stats.wait_seconds += waited
-            for fut in done:
-                for expert_id in pending.pop(fut):
-                    yield expert_id, self.get(layer, expert_id)
-        for expert_id in unrequested:
-            yield expert_id, self.get(layer, expert_id)
+        remaining = list(experts)
+        while remaining:
+            batches: dict[int, list[int]] = {}
+            for expert in remaining:
+                key = (layer, expert)
+                load = self._futures.get(key)
+                if load is not None or self.cache.peek(key) is not None:
+                    batches.setdefault(0 if merge or load is None else id(load), []).append(expert)
+            if not batches and not self.request_many(layer, remaining):
+                raise RuntimeError(f"no free expert slots for layer {layer}")
+            for _, batch in sorted(batches.items(), key=lambda item: item[0] != 0):
+                yield batch, [self.get(layer, expert).slot for expert in batch]
+            served = {expert for batch in batches.values() for expert in batch}
+            remaining = [expert for expert in remaining if expert not in served]
 
     def record_route(self, layer: int, experts: Iterable[int]) -> None:
         self._ensure_open()
         layer = self._validate_key(layer, 0)[0]
         routed = tuple(self._validate_key(layer, expert)[1] for expert in experts)
         selected = tuple(sorted(set(routed)))
-        with self._lock:
-            previous = self._recent[layer][-1] if self._recent[layer] else ()
-            for old in previous:
-                self._transitions[(layer, old)].update(selected)
-            self._freq[layer].update(routed)
-            self._recent[layer].append(selected)
-            self.stats.routes += len(routed)
-            for expert in selected:
-                self.cache.mark_hot((layer, expert), self._freq[layer][expert] >= 4)
+        for old in self._recent.get(layer, ()):
+            self._transitions[(layer, old)].update(selected)
+        self._freq[layer].update(routed)
+        self._recent[layer] = selected
+        self.stats.routes += len(routed)
+        for expert in selected:
+            self.cache.mark_hot((layer, expert), self._freq[layer][expert] >= HOT_ROUTES)
 
     def prefetch_predictions(self, layer: int, selected: Iterable[int]) -> None:
         self._ensure_open()
@@ -483,55 +396,48 @@ class ExpertStore:
         if not self.prefetch_count:
             return
         candidates = Counter()
-        with self._lock:
-            for expert in selected:
-                candidates.update(self._transitions[(layer, expert)])
-            if not candidates:
-                candidates.update(self._freq[layer])
-            if layer + 1 < self.num_layers:
-                candidates.update({e: n * 2 for e, n in self._freq[layer + 1].items()})
+        for expert in selected:
+            candidates.update(self._transitions[(layer, expert)])
+        if not candidates:
+            candidates.update(self._freq[layer])
+        if layer + 1 < self.num_layers:
+            candidates.update({e: n * 2 for e, n in self._freq[layer + 1].items()})
         for expert, _ in candidates.most_common(self.prefetch_count):
             self.request(layer, expert, prefetch=True)
         if layer + 1 < self.num_layers:
-            with self._lock:
-                next_ids = self._freq[layer + 1].most_common(self.prefetch_count)
-            for expert, _ in next_ids:
+            for expert, _ in self._freq[layer + 1].most_common(self.prefetch_count):
                 self.request(layer + 1, expert, prefetch=True)
 
     def snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            stale = sum(f.done() for f in self._futures.values())
-            out = asdict(self.stats)
-            out["inflight"] = len(self._futures)
-            out["completed_prefetch"] = stale
-            out["ready_prefetch"] = len(self._prefetched_ready)
-            out["prefetch_limit"] = self._max_speculative
-            frequent = Counter(
-                {
-                    (layer, expert): count
-                    for layer, counts in self._freq.items()
-                    for expert, count in counts.items()
-                }
-            )
-            out["frequent_experts"] = [
-                {"layer": layer, "expert": expert, "count": count}
-                for (layer, expert), count in frequent.most_common(20)
-            ]
+        out = asdict(self.stats)
+        out["inflight"] = len(self._futures)
+        out["completed_prefetch"] = sum(self._futures[key].done() for key in self._future_prefetch)
+        out["ready_prefetch"] = len(self._prefetched_ready)
+        out["prefetch_limit"] = self._max_speculative
+        frequent = Counter(
+            {
+                (layer, expert): count
+                for layer, counts in self._freq.items()
+                for expert, count in counts.items()
+            }
+        )
+        out["frequent_experts"] = [
+            {"layer": layer, "expert": expert, "count": count}
+            for (layer, expert), count in frequent.most_common(20)
+        ]
         out["cache"] = self.cache.snapshot()
         return out
 
     def close(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            futures = list(self._futures.values())
-            self.stats.prefetch_wasted += len(self._future_prefetch) + len(self._prefetched_ready)
-            self._futures.clear()
-            self._future_prefetch.clear()
-            self._prefetched_ready.clear()
-        for future in futures:
-            future.cancel()
+        if self._closed:
+            return
+        self._closed = True
+        self.fence()
+        self.slab.pool.close()
+        self.stats.prefetch_wasted += len(self._future_prefetch) + len(self._prefetched_ready)
+        self._futures.clear()
+        self._future_prefetch.clear()
+        self._prefetched_ready.clear()
 
     def __enter__(self) -> ExpertStore:
         self._ensure_open()

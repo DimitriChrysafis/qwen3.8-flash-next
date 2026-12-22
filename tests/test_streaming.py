@@ -291,3 +291,56 @@ def test_ple_keeps_cached_row_evicted_by_same_request(tmp_path):
             np.testing.assert_array_equal(out[1], first[0])
             assert store.snapshot()["loaded_bytes"] == 2 * row_bytes
             assert store.snapshot()["cache"]["bytes"] <= row_bytes
+
+
+def expert_store(path, slots, **kwargs):
+    index = SafeTensorIndex(path, workers=3)
+    one_bytes = sum(
+        index.tensors[f"model.layers.0.mlp.switch_mlp.{p}_proj.{suffix}"].row_bytes
+        for p in ("gate", "up", "down")
+        for suffix in ("weight", "scales", "biases")
+    )
+    return ExpertStore(
+        index, one_bytes * slots, num_layers=1, num_experts=4, group_size=32, bits=4, **kwargs
+    )
+
+
+def test_failed_expert_read_returns_its_slots(tmp_path):
+    tiny_file(tmp_path)
+    store = expert_store(tmp_path, slots=2, prefetch=0)
+    file = tmp_path / "model.safetensors"
+    data = file.read_bytes()
+    with open(file, "r+b") as handle:
+        handle.truncate(16)
+    with pytest.raises(OSError):
+        store.get(0, 1)
+    file.write_bytes(data)
+    assert store.snapshot()["inflight"] == 0
+    assert store.get(0, 1).slot != store.get(0, 2).slot
+    store.close()
+    store.index.close()
+
+
+def test_eviction_skips_experts_the_layer_still_needs(tmp_path):
+    tiny_file(tmp_path)
+    store = expert_store(tmp_path, slots=2, prefetch=0)
+    store.get(0, 0)
+    store.get(0, 1)
+    store.prepare(0, [0, 2, 3])
+    assert store.cache.peek((0, 0)) is not None
+    assert store.cache.peek((0, 1)) is None
+    assert list(store.request_many(0, [3])) == []
+    store.close()
+    store.index.close()
+
+
+def test_row_pool_rejects_out_of_range_slots(tmp_path):
+    tiny_file(tmp_path)
+    store = expert_store(tmp_path, slots=2)
+    for rows, slots in (([4], [0]), ([0], [2])):
+        with pytest.raises(IndexError):
+            store.slab.pool.load(0, rows, slots)
+    store.close()
+    with pytest.raises(RuntimeError):
+        store.slab.pool.load(0, [0], [0])
+    store.index.close()

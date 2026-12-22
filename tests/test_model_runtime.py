@@ -1,9 +1,12 @@
 import mlx.core as mx
 import numpy as np
+import pytest
 from tiny import build_checkpoint
 
+import colibri_runtime.storage as storage
 from colibri_runtime.load import load_model
 
+EXPERT_BYTES = 3 * 32 * 64 // 2 + 2 * 32 * 2 * 4 + 64 * 1 * 4
 IDS = [2, 3, 4, 1, 5, 6, 9, 9, 12, 30, 31, 7, 8, 40]
 
 
@@ -31,3 +34,29 @@ def test_decode_matches_prefill(tmp_path):
     steps = logits(model, [[token] for token in IDS])
     np.testing.assert_allclose(steps, full, atol=0.15)
     model.close()
+
+
+@pytest.mark.parametrize("slots", [1, 4, 7])
+def test_small_expert_budget_matches_full_cache(tmp_path, slots):
+    build_checkpoint(tmp_path)
+    outputs = []
+    for count in (36, slots):
+        model, _ = load_model(tmp_path, expert_budget_bytes=EXPERT_BYTES * count)
+        assert model.expert_store.slab.slots == count
+        outputs.append(logits(model, [IDS[:8], IDS[8:9], IDS[9:10], IDS[10:]]))
+        assert model.expert_store.cache.snapshot()["bytes"] <= EXPERT_BYTES * count
+        model.close()
+    np.testing.assert_array_equal(*outputs)
+
+
+def test_python_row_pool_matches_native_pool(tmp_path, monkeypatch):
+    build_checkpoint(tmp_path)
+    outputs = []
+    for _ in range(2):
+        model, _ = load_model(tmp_path, expert_budget_bytes=EXPERT_BYTES * 9)
+        outputs.append(logits(model, [IDS[:8], IDS[8:9]]))
+        disk = model.expert_store.index.snapshot()
+        assert disk["bytes_read"] >= model.expert_store.stats.loaded_bytes > 0
+        model.close()
+        monkeypatch.setattr(storage, "_rowio", None)
+    np.testing.assert_array_equal(*outputs)

@@ -7,10 +7,11 @@ import os
 import struct
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
@@ -40,6 +41,24 @@ _DTYPES = {
 }
 
 
+MLX_DTYPES = {
+    "BOOL": mx.bool_,
+    "U8": mx.uint8,
+    "I8": mx.int8,
+    "U16": mx.uint16,
+    "I16": mx.int16,
+    "U32": mx.uint32,
+    "I32": mx.int32,
+    "U64": mx.uint64,
+    "I64": mx.int64,
+    "F16": mx.float16,
+    "BF16": mx.bfloat16,
+    "F32": mx.float32,
+}
+
+Segment = tuple[int, int, int, int, int, int, int]
+
+
 @dataclass(frozen=True)
 class TensorInfo:
     name: str
@@ -66,6 +85,55 @@ class IOStats:
     rows_read: int = 0
 
 
+class RowPool:
+    def __init__(
+        self, workers: int, buffers: Sequence[Any], groups: Sequence[Sequence[Segment]]
+    ) -> None:
+        self._views = [np.frombuffer(buffer, dtype=np.uint8) for buffer in buffers]
+        self._groups = groups
+        self._lock = threading.Lock()
+        self._calls = 0
+        self._bytes = 0
+        self._seconds = 0.0
+        self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="colibri-rows")
+
+    def load(
+        self, group: int, rows: Sequence[int], slots: Sequence[int], speculative: bool = False
+    ) -> Future:
+        jobs = []
+        for fd, base, row_bytes, total, buffer, dest, stride in self._groups[group]:
+            previous = None
+            for row, slot in sorted(zip(rows, slots, strict=True)):
+                start = dest + slot * stride
+                view = self._views[buffer][start : start + row_bytes]
+                if not 0 <= row < total or len(view) != row_bytes:
+                    raise IndexError("row or slot out of range")
+                if previous is not None and row == previous + 1:
+                    jobs[-1][2].append(view)
+                else:
+                    jobs.append((fd, base + row * row_bytes, [view]))
+                previous = row
+        return self._executor.submit(self._read, jobs)
+
+    def _read(self, jobs: list[tuple[int, int, list[np.ndarray]]]) -> None:
+        for fd, offset, views in jobs:
+            started = time.perf_counter()
+            expected = sum(len(view) for view in views)
+            if os.preadv(fd, views, offset) != expected:
+                raise OSError(f"short pread at offset {offset}")
+            with self._lock:
+                self._calls += 1
+                self._bytes += expected
+                self._seconds += time.perf_counter() - started
+
+    def stats(self) -> tuple[int, int, float]:
+        with self._lock:
+            return self._calls, self._bytes, self._seconds
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=True, cancel_futures=True)
+
+
 class SafeTensorIndex:
     def __init__(self, model_dir: str | Path, workers: int = 4) -> None:
         self.model_dir = Path(model_dir)
@@ -75,12 +143,14 @@ class SafeTensorIndex:
         self.stats = IOStats()
         self._lock = threading.Lock()
         self._fds: dict[Path, int] = {}
+        self._pools: list[Any] = []
         self._closed = False
+        self.workers = max(1, workers)
         files = sorted(self.model_dir.glob("*.safetensors"))
         if not files:
             raise FileNotFoundError(f"no safetensors in {self.model_dir}")
         self.executor = ThreadPoolExecutor(
-            max_workers=max(1, workers), thread_name_prefix="colibri-io"
+            max_workers=self.workers, thread_name_prefix="colibri-io"
         )
         try:
             for path in files:
@@ -262,6 +332,25 @@ class SafeTensorIndex:
         rows = tuple(rows)
         return self.executor.submit(self.read_rows_numpy, name, rows)
 
+    def segment(self, name: str, buffer: int, dest: int = 0, stride: int | None = None) -> Segment:
+        info = self.tensors[name]
+        row_bytes = info.row_bytes
+        return (
+            self._fd(info.path),
+            info.offset,
+            row_bytes,
+            info.shape[0],
+            buffer,
+            dest,
+            row_bytes if stride is None else stride,
+        )
+
+    def open_pool(self, buffers: Sequence[Any], groups: Sequence[Sequence[Segment]]) -> Any:
+        self._ensure_open()
+        pool = getattr(_rowio, "Pool", RowPool)(self.workers, buffers, groups)
+        self._pools.append(pool)
+        return pool
+
     def _ensure_open(self) -> None:
         with self._lock:
             if self._closed:
@@ -269,13 +358,22 @@ class SafeTensorIndex:
 
     def snapshot(self) -> dict[str, int | float]:
         with self._lock:
-            return asdict(self.stats)
+            out = asdict(self.stats)
+        for pool in self._pools:
+            calls, nbytes, seconds = pool.stats()
+            out["pread_calls"] += calls
+            out["bytes_read"] += nbytes
+            out["requested_bytes"] += nbytes
+            out["read_seconds"] += seconds
+        return out
 
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
+        for pool in self._pools:
+            pool.close()
         try:
             self.executor.shutdown(wait=True, cancel_futures=True)
         finally:

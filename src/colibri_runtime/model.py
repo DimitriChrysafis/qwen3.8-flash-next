@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -430,59 +431,39 @@ class StreamedSparseMoeBlock(nn.Module):
         shared = mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
         mx.async_eval(shared)
         mx.eval(idx, weights)
+        self.store.fence()
         idx_np = np.asarray(idx).reshape(-1, self.top_k)
         flat_x = x.reshape(-1, x.shape[-1])
-        n_tokens = flat_x.shape[0]
-        if n_tokens == 1:
-            row_ids = idx_np[0].tolist()
-            unique_ids = list(dict.fromkeys(row_ids))
-            self.store.prepare(self.layer_idx, unique_ids)
-            self.store.on_block_enter(self.layer_idx, x)
-            slot_map: dict[int, list[int]] = {}
-            for slot, eid in enumerate(row_ids):
-                slot_map.setdefault(eid, []).append(slot)
-            slot_outputs: list[mx.array | None] = [None] * self.top_k
-            for expert_id, expert_slice in self.store.iter_ready(self.layer_idx, unique_ids):
-                result = expert_slice(flat_x).astype(x.dtype)
-                mx.async_eval(result)
-                for slot in slot_map[expert_id]:
-                    slot_outputs[slot] = result
-            stacked = mx.concatenate(slot_outputs, axis=0)
-            routed = (stacked * weights.reshape(self.top_k, 1)).sum(0, keepdims=True)
-            routed = routed.astype(x.dtype).reshape(x.shape)
-            self.store.record_route(self.layer_idx, row_ids)
-            self.store.prefetch_predictions(self.layer_idx, unique_ids)
-            return routed + shared
-
         flat_ids = idx_np.reshape(-1)
         order = np.argsort(flat_ids, kind="stable")
-        sorted_ids = flat_ids[order]
-        unique_ids_arr, split_idx = np.unique(sorted_ids, return_index=True)
-        unique_ids = unique_ids_arr.tolist()
-        self.store.prepare(self.layer_idx, unique_ids)
-        groups: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        ends = list(split_idx[1:]) + [len(order)]
-        for eid, start, end in zip(unique_ids, split_idx, ends, strict=True):
-            pos = order[start:end]
-            groups[eid] = (pos // self.top_k, pos)
-        routed_positions = []
-        routed_results = []
-        for expert_id, expert_slice in self.store.iter_ready(self.layer_idx, unique_ids):
-            tokens, positions = groups[expert_id]
-            selected = mx.take(flat_x, mx.array(tokens), axis=0)
-            result = expert_slice(selected).astype(x.dtype)
-            mx.async_eval(result)
-            routed_positions.append(mx.array(positions))
-            routed_results.append(result)
-        positions = mx.concatenate(routed_positions)
-        results = mx.concatenate(routed_results, axis=0)
-        slots = mx.put_along_axis(
-            mx.zeros((n_tokens * self.top_k, x.shape[-1]), dtype=x.dtype),
-            positions[:, None],
-            results,
-            axis=0,
+        unique_ids_arr, starts, counts = np.unique(
+            flat_ids[order], return_index=True, return_counts=True
         )
-        routed = slots.reshape(n_tokens, self.top_k, -1)
+        unique_ids = unique_ids_arr.tolist()
+        spans = dict(
+            zip(unique_ids, zip(starts.tolist(), counts.tolist(), strict=True), strict=True)
+        )
+        single = flat_x.shape[0] == 1
+        self.store.prepare(self.layer_idx, unique_ids)
+        self.store.on_block_enter(self.layer_idx, x)
+        positions = []
+        results = []
+        for experts, slots in self.store.iter_ready(self.layer_idx, unique_ids, merge=single):
+            by_count = defaultdict(list)
+            for expert, slot in zip(experts, slots, strict=True):
+                start, count = spans[expert]
+                by_count[count].append((start, slot))
+            for count, group in by_count.items():
+                rows = order[np.array([start for start, _ in group])[:, None] + np.arange(count)]
+                selected = flat_x[None] if single else flat_x[mx.array(rows // self.top_k)]
+                result = self.store.slab(selected, [slot for _, slot in group])
+                positions.append(rows.reshape(-1))
+                results.append(result.reshape(-1, x.shape[-1]))
+            self.store.hold(self.layer_idx, experts, results[-len(by_count) :])
+            mx.async_eval(results[-len(by_count) :])
+        inverse = np.empty(flat_ids.size, dtype=np.int32)
+        inverse[np.concatenate(positions)] = np.arange(flat_ids.size, dtype=np.int32)
+        routed = mx.concatenate(results)[mx.array(inverse)].reshape(-1, self.top_k, x.shape[-1])
         routed = (routed * weights.reshape(-1, self.top_k)[..., None]).sum(1)
         routed = routed.astype(x.dtype).reshape(x.shape)
         self.store.record_route(self.layer_idx, flat_ids.tolist())

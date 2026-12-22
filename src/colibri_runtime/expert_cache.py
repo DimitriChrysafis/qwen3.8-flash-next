@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import heapq
 import threading
-from collections.abc import Hashable
+from collections.abc import Container, Hashable
 from dataclasses import asdict, dataclass
 from time import monotonic
 from typing import Any
@@ -191,9 +191,7 @@ class ExpertCache:
             pinned_bytes_other = (self.stats.bytes - self._unpinned_bytes) - (
                 old.nbytes if (old is not None and old.pinned) else 0
             )
-            pinned_count_other = self._pinned_count - (
-                1 if (old is not None and old.pinned) else 0
-            )
+            pinned_count_other = self._pinned_count - (1 if (old is not None and old.pinned) else 0)
             if (self.max_bytes is not None and pinned_bytes_other + size > self.max_bytes) or (
                 self.max_items is not None and pinned_count_other + 1 > self.max_items
             ):
@@ -344,6 +342,21 @@ class ExpertCache:
             if top is not None:
                 return top[3]
         return None
+
+    def evict(self, keep: Container[Hashable] = ()) -> tuple[Hashable, Any] | None:
+        with self._lock:
+            held = []
+            while (victim := self._victim()) is not None and victim in keep:
+                self.pin(victim)
+                held.append(victim)
+            entry = None
+            if victim is not None:
+                entry = self._items.pop(victim)
+                self._remove_entry_accounting(victim, entry)
+                self.stats.evictions += 1
+            for key in held:
+                self.unpin(key)
+            return None if entry is None else (victim, entry.value)
 
     def _evict_if_needed(self) -> None:
         while self._over():
