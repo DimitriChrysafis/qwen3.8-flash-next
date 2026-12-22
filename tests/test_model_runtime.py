@@ -131,3 +131,18 @@ def test_ple_rows_survive_a_tiny_budget(tmp_path):
     )
     full.close()
     tight.close()
+
+
+@pytest.mark.parametrize("keep", [1, 3])
+def test_logits_to_keep_matches_the_full_forward(tmp_path, keep):
+    build_checkpoint(tmp_path)
+    model, _ = load_model(tmp_path, expert_budget_bytes=1 << 20, ple_budget_bytes=1 << 16)
+    outputs = []
+    for count in (0, keep):
+        cache = model.make_cache()
+        prompt = model(mx.array([IDS]), cache=cache, logits_to_keep=count)[:, -keep:]
+        after = model(mx.array([[5]]), cache=cache)
+        outputs.append(np.array(mx.concatenate([prompt, after], 1).astype(mx.float32)))
+    assert outputs[1].shape[1] == keep + 1
+    np.testing.assert_allclose(outputs[1], outputs[0], rtol=1e-2, atol=1e-2)
+    model.close()

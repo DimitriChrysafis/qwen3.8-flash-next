@@ -800,8 +800,8 @@ class Model(nn.Module):
         if not args.text.tie_word_embeddings:
             self.lm_head = nn.Linear(args.text.hidden_size, args.text.vocab_size, bias=False)
 
-    def __call__(self, inputs, cache=None, input_embeddings=None):
-        out = self.model(inputs, cache, input_embeddings)
+    def __call__(self, inputs, cache=None, input_embeddings=None, logits_to_keep=0):
+        out = self.model(inputs, cache, input_embeddings)[:, -logits_to_keep:]
         if self.args.text.tie_word_embeddings:
             return self.model.embed_tokens.as_linear(out)
         return self.lm_head(out)

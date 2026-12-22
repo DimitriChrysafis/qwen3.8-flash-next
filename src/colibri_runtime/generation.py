@@ -119,7 +119,7 @@ def generate_tokens(
     )
     cache = model.make_cache()
     t0 = time.perf_counter()
-    logits = model(ids, cache=cache)
+    logits = model(ids, cache=cache, logits_to_keep=1)
     mx.eval(logits)
     prefill_done = time.perf_counter()
     generated: list[int] = []
@@ -137,7 +137,6 @@ def generate_tokens(
             break
         if step + 1 < max_tokens:
             logits = model(token[:, None], cache=cache)
-            mx.eval(logits)
     done = time.perf_counter()
     return generated, {
         "started": t0,
