@@ -10,10 +10,13 @@ import mlx.core as mx
 import numpy as np
 import psutil
 
+from .prompt_state import PromptState
+
 
 @dataclass(slots=True)
 class GenerationMetrics:
     prompt_tokens: int
+    reused_tokens: int
     generated_tokens: int
     decode_tokens: int
     load_seconds: float
@@ -99,6 +102,7 @@ def generate_tokens(
     eos_token_id: int | Iterable[int] | None = None,
     seed: int = 0,
     on_token: Callable[[int], None] | None = None,
+    state: PromptState | None = None,
 ) -> tuple[list[int], dict[str, float]]:
     if max_tokens < 0:
         raise ValueError("max_tokens must be nonnegative")
@@ -110,6 +114,10 @@ def generate_tokens(
         raise ValueError("input_ids must be one- or two-dimensional")
     if ids.shape[1] == 0:
         raise ValueError("input_ids must contain at least one token")
+    if ids.shape[0] != 1:
+        raise ValueError("input_ids must contain one prompt")
+    prompt = ids[0].tolist()
+    state = PromptState() if state is None else state
     eos_ids = (
         frozenset()
         if eos_token_id is None
@@ -117,9 +125,9 @@ def generate_tokens(
         if isinstance(eos_token_id, int)
         else frozenset(eos_token_id)
     )
-    cache = model.make_cache()
+    reused = state.reusable(prompt)
     t0 = time.perf_counter()
-    logits = model(ids, cache=cache, logits_to_keep=1)
+    logits = state.read(model, prompt)
     mx.eval(logits)
     prefill_done = time.perf_counter()
     generated: list[int] = []
@@ -136,9 +144,10 @@ def generate_tokens(
         if eos_ids and value in eos_ids:
             break
         if step + 1 < max_tokens:
-            logits = model(token[:, None], cache=cache)
+            logits = state.append(model, token[:, None], [value])
     done = time.perf_counter()
     return generated, {
+        "reused": reused,
         "started": t0,
         "prefill_done": prefill_done,
         "first_token": first_at if first_at is not None else done,
@@ -156,6 +165,7 @@ def metrics(
 ) -> dict[str, object]:
     if prompt_tokens < 0 or generated_tokens < 0:
         raise ValueError("token counts must be nonnegative")
+    reused = int(timing.get("reused", 0))
     prefill = timing["prefill_done"] - timing["started"]
     generation = timing["done"] - timing["first_token"]
     decode_tokens = max(0, generated_tokens - 1)
@@ -166,13 +176,14 @@ def metrics(
     }
     result = GenerationMetrics(
         prompt_tokens=prompt_tokens,
+        reused_tokens=reused,
         generated_tokens=generated_tokens,
         decode_tokens=decode_tokens,
         load_seconds=load_seconds,
         prefill_seconds=prefill,
         generation_seconds=generation,
         ttft_seconds=timing["first_token"] - timing["started"],
-        prompt_tokens_per_second=prompt_tokens / prefill if prefill else 0.0,
+        prompt_tokens_per_second=(prompt_tokens - reused) / prefill if prefill else 0.0,
         generation_tokens_per_second=decode_tokens / generation if generation else 0.0,
         rss_bytes=process.memory_info().rss,
         average_rss_bytes=memory["average_rss_bytes"],
