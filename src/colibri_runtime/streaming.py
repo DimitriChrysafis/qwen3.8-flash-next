@@ -156,8 +156,10 @@ class RouteLookahead:
         scores = raw + self._bias[layer]
         count = min(count, scores.shape[1])
         best = np.argpartition(-scores, count - 1, axis=-1)[:, :count]
-        votes = np.bincount(best.reshape(-1), minlength=scores.shape[1])
-        return np.lexsort((-scores.max(0), -votes))[: np.count_nonzero(votes)].tolist()
+        votes = np.bincount(best.reshape(-1))
+        chosen = np.flatnonzero(votes)
+        order = np.lexsort((-scores[:, chosen].max(0), -votes[chosen]))
+        return chosen[order].tolist()
 
     def observe(self, layer: int, logits: mx.array) -> None:
         raw = self._raw.pop(layer, None)
@@ -461,15 +463,19 @@ class ExpertStore:
         if routes.min() < 0 or routes.max() >= self.num_experts:
             raise IndexError(f"expert outside [0, {self.num_experts})")
         tokens, width = routes.shape
-        self._routes[layer] += np.bincount(routes.reshape(-1), minlength=self.num_experts)
-        age = np.repeat(np.arange(tokens - 1, -1, -1), width)
-        weights = np.bincount(
-            routes.reshape(-1), np.exp2(-DECAY_BITS * age), minlength=self.num_experts
-        )
-        selected = np.flatnonzero(weights)
         self._clock[layer] += tokens
         now = self._clock[layer] * DECAY_BITS
-        heat = np.logaddexp2(self._heat[layer, selected], np.log2(weights[selected]) + now)
+        if tokens == 1:
+            selected = routes[0]
+            np.add.at(self._routes[layer], selected, 1)
+        else:
+            flat = routes.reshape(-1)
+            self._routes[layer] += np.bincount(flat, minlength=self.num_experts)
+            age = np.repeat(np.arange(tokens - 1, -1, -1), width)
+            weights = np.bincount(flat, np.exp2(-DECAY_BITS * age), minlength=self.num_experts)
+            selected = np.flatnonzero(weights)
+            now = now + np.log2(weights[selected])
+        heat = np.logaddexp2(self._heat[layer, selected], now)
         self._heat[layer, selected] = heat
         for expert, score in zip(selected.tolist(), heat.tolist(), strict=True):
             self._rank((layer, expert), score)
