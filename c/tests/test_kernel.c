@@ -17,8 +17,8 @@ static int close_enough(float a, float b, float tol) {
 
 static void test_rmsnorm(void) {
     uint64_t st = 7;
-    float x[257], w[257], y[257], ref[257];
-    for (int i = 0; i < 257; i++) {
+    float x[512], w[512], y[512], ref[512];
+    for (int i = 0; i < 512; i++) {
         x[i] = frand(&st);
         w[i] = frand(&st) + 1.0f;
     }
@@ -122,7 +122,7 @@ static void test_topk(void) {
 // packed values from mlx 0.32.2 (verified against mx.quantize/dequantize)
 static void test_dequant_mlx_vectors(void) {
     // w = -16..15, group 32, 4 bit: scale 2, bias -16
-    uint32_t q[1] = {0x43322110};
+    uint32_t q[4] = {0x43322110};
     float scales[1] = {2.0f}, biases[1] = {-16.0f};
     float out[32];
     // the first word covers values -16..-9
