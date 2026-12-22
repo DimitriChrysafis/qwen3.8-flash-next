@@ -84,6 +84,7 @@ def run_case(args: argparse.Namespace, name: str, prompt: str) -> dict[str, obje
         str(args.expert_prefetch),
         "--ple-prefetch",
         str(args.ple_prefetch),
+        *(["--direct-io"] if args.direct_io else []),
         "benchmark",
         "--prompt",
         prompt,
@@ -119,7 +120,8 @@ def main() -> int:
     parser.add_argument("--ple-budget-gib", type=_positive_float, default=1.0)
     parser.add_argument("--mlx-cache-gib", type=_positive_float, default=1.0)
     parser.add_argument("--mlx-memory-gib", type=_positive_float, default=28.0)
-    parser.add_argument("--io-workers", type=_positive_int, default=6)
+    parser.add_argument("--io-workers", type=_positive_int, default=12)
+    parser.add_argument("--direct-io", action="store_true")
     parser.add_argument("--expert-prefetch", type=_nonnegative_int, default=2)
     parser.add_argument("--ple-prefetch", type=_nonnegative_int, default=8)
     args = parser.parse_args()

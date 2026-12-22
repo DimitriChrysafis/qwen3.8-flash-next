@@ -86,7 +86,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--mlx-cache-gib", type=_positive_float, default=1.0)
     parser.add_argument("--mlx-memory-gib", type=_positive_float, default=28.0)
     parser.add_argument("--cache-policy", choices=["lru", "lfu", "adaptive"], default="adaptive")
-    parser.add_argument("--io-workers", type=_positive_int, default=6)
+    parser.add_argument("--io-workers", type=_positive_int, default=12)
+    parser.add_argument("--direct-io", action="store_true")
     parser.add_argument("--expert-prefetch", type=_nonnegative_int, default=2)
     parser.add_argument("--ple-prefetch", type=_nonnegative_int, default=8)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -119,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
             ple_budget_bytes=_bytes_gib(args.ple_budget_gib),
             cache_policy=args.cache_policy,
             io_workers=args.io_workers,
+            direct_io=args.direct_io,
             prefetch_experts=args.expert_prefetch,
             prefetch_ple=args.ple_prefetch,
         )

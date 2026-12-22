@@ -21,10 +21,11 @@ def load_model(
     expert_budget_bytes: int = 8 << 30,
     ple_budget_bytes: int = 1 << 30,
     cache_policy: str = "adaptive",
-    io_workers: int = 6,
+    io_workers: int = 12,
     prefetch_experts: int = 2,
     prefetch_ple: int = 8,
     evaluate: bool = False,
+    direct_io: bool = False,
 ) -> tuple[Model, dict[str, Any]]:
     path = Path(path)
     if not path.is_dir():
@@ -33,7 +34,7 @@ def load_model(
     if not isinstance(config, dict):
         raise ValueError("config.json must contain an object")
     args = ModelArgs.from_dict(config)
-    index = SafeTensorIndex(path, workers=io_workers)
+    index = SafeTensorIndex(path, workers=io_workers, direct=direct_io)
     experts = None
     ple = None
     model = None

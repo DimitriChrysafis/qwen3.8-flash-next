@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import math
 import operator
@@ -134,9 +136,19 @@ class RowPool:
         self._executor.shutdown(wait=True, cancel_futures=True)
 
 
+def _open(path: Path, direct: bool) -> int:
+    fd = os.open(path, os.O_RDONLY)
+    with contextlib.suppress(AttributeError, OSError):
+        fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
+        if direct:
+            fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+    return fd
+
+
 class SafeTensorIndex:
-    def __init__(self, model_dir: str | Path, workers: int = 4) -> None:
+    def __init__(self, model_dir: str | Path, workers: int = 4, direct: bool = False) -> None:
         self.model_dir = Path(model_dir)
+        self.direct = direct
         if not self.model_dir.is_dir():
             raise NotADirectoryError(self.model_dir)
         self.tensors: dict[str, TensorInfo] = {}
@@ -160,7 +172,7 @@ class SafeTensorIndex:
             raise
 
     def _parse(self, path: Path) -> None:
-        fd = os.open(path, os.O_RDONLY)
+        fd = _open(path, self.direct)
         try:
             raw = os.pread(fd, 8, 0)
             if len(raw) != 8:
@@ -227,7 +239,7 @@ class SafeTensorIndex:
                 raise RuntimeError("safetensor index is closed")
             fd = self._fds.get(path)
             if fd is None:
-                fd = os.open(path, os.O_RDONLY)
+                fd = _open(path, self.direct)
                 self._fds[path] = fd
             return fd
 

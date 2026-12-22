@@ -60,3 +60,13 @@ def test_python_row_pool_matches_native_pool(tmp_path, monkeypatch):
         model.close()
         monkeypatch.setattr(storage, "_rowio", None)
     np.testing.assert_array_equal(*outputs)
+
+
+def test_direct_io_reads_the_same_bytes(tmp_path):
+    build_checkpoint(tmp_path)
+    outputs = []
+    for direct in (False, True):
+        model, _ = load_model(tmp_path, expert_budget_bytes=EXPERT_BYTES * 9, direct_io=direct)
+        outputs.append(logits(model, [IDS[:8], IDS[8:9]]))
+        model.close()
+    np.testing.assert_array_equal(*outputs)
