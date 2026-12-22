@@ -356,6 +356,8 @@ struct qmodel {
     qlayer layers[QMODEL_MAX_LAYERS];
     int n_layers;
     cache_t expert_cache, ple_cache;
+    double *expert_heat; // [layers, experts] log2 of decayed route counts
+    double *route_clock; // [layers] log2 weight of the newest token
     uint64_t expert_budget, ple_budget;
     int64_t ple_rows_per_shard;
     qstats stats;
@@ -386,6 +388,8 @@ void model_free(qmodel *m) {
         free(m->mw.items[i]);
     }
     free(m->mw.items);
+    free(m->expert_heat);
+    free(m->route_clock);
     cache_destroy(&m->expert_cache);
     cache_destroy(&m->ple_cache);
     st_index_close(&m->ix);
@@ -412,6 +416,7 @@ const qstats *model_stats(const qmodel *m) { return &m->stats; }
 void model_set_tokenizer(qmodel *m, tokenizer *tok) { m->tok = tok; }
 
 #define EXPERT_BATCH 32
+#define ROUTE_DECAY_BITS 0.0740005814437767
 
 // ---------------------------------------------------------------------------
 // expert + ple stores
@@ -609,52 +614,118 @@ static void expert_run(void *context, size_t index) {
     free(x);
 }
 
-static int ple_rows_load(qmodel *m, const int64_t *gids, size_t n, float *out,
-                         err_t *err) {
-    int64_t rps = m->ple_rows_per_shard;
-    int nhead = (m->cfg.ngram_size - 1) * m->cfg.heads_per_ngram;
-    int row_width = m->cfg.ple_embed_dim / nhead;
-    for (size_t i = 0; i < n; i++) {
-        int64_t gid = gids[i];
-        int64_t shard = gid / rps;
-        int64_t row = gid % rps;
-        uint64_t key = ((uint64_t)(uint32_t)shard << 32) | (uint32_t)row;
-        float *v = cache_get(&m->ple_cache, key);
-        if (!v) {
-            char wname[512];
-            snprintf(wname, sizeof(wname),
-                     "model.layers.%d.ple.ple_embedding.ngram_embedding.shard_%lld.weight",
-                     m->cfg.ple_layer, (long long)shard);
-            mweight *wshard = mw_find(&m->mw, wname);
-            if (!wshard) {
-                // shard tensors are streamed, not in the dense set; build a
-                // temporary mweight around the index entry
-                wshard = xcalloc(1, sizeof(mweight));
-                st_tensor *t = st_find(&m->ix, wname);
-                if (!t) {
-                    err_set(err, "missing PLE shard tensor %s", wname);
-                    free(wshard);
-                    return -1;
-                }
-                wshard->t = t;
-                wshard->rows = t->shape[0];
-                wshard->cols = t->shape[1];
-            }
-            v = xmalloc((size_t)row_width * sizeof(float));
-            int64_t one = row;
-            double t0 = now_s();
-            if (read_dequant_rows(m, wshard, &one, 1, v, m->cfg.ple_group_size, err) != 0) { free(v); return -1; }
-            m->stats.ple_loads++;
-            m->stats.ple_wait_seconds += now_s() - t0;
-            m->stats.ple_bytes += (uint64_t)row_width * 4;
-            if (!cache_put(&m->ple_cache, key, v, (uint64_t)row_width * 4, 0, 0)) {
-                free(v);
-                return -1;
-            }
+#define PLE_BATCH 1024
+
+typedef struct {
+    int64_t gid;
+    size_t at;
+} ple_want;
+
+typedef struct {
+    st_tensor *parts[3]; // weight, scales, biases; the last two may be absent
+    int64_t row;
+    uint8_t *raw[3];
+    io_job jobs[3];
+    size_t first, last; // span in the sorted want list
+} ple_read;
+
+static int compare_want(const void *left, const void *right) {
+    const ple_want *a = left, *b = right;
+    return (a->gid > b->gid) - (a->gid < b->gid);
+}
+
+static size_t tensor_row_bytes(const st_tensor *t) {
+    return t ? (size_t)(t->nbytes / (uint64_t)t->shape[0]) : 0;
+}
+
+static int ple_read_start(qmodel *m, ple_read *r, err_t *err) {
+    static const char *const kind[3] = {"weight", "scales", "biases"};
+    char name[256];
+    for (int j = 0; j < 3; j++) {
+        snprintf(name, sizeof(name),
+                 "model.layers.%d.ple.ple_embedding.ngram_embedding.shard_%lld.%s",
+                 m->cfg.ple_layer, (long long)(r->row / m->ple_rows_per_shard), kind[j]);
+        r->parts[j] = st_find(&m->ix, name);
+        if (j == 0 && !r->parts[0]) {
+            err_set(err, "missing PLE shard tensor %s", name);
+            return -1;
         }
-        memcpy(out + i * (size_t)row_width, v, (size_t)row_width * sizeof(float));
+    }
+    r->row %= m->ple_rows_per_shard;
+    size_t side = tensor_row_bytes(r->parts[1]);
+    r->raw[0] = xcalloc(1, tensor_row_bytes(r->parts[0]) + 2 * side);
+    r->raw[1] = r->raw[0] + tensor_row_bytes(r->parts[0]);
+    r->raw[2] = r->raw[1] + side;
+    for (int j = 0; j < 3; j++) {
+        if (r->parts[j] &&
+            st_read_rows_async(&m->ix, r->parts[j], &r->row, 1, r->raw[j], &r->jobs[j]) != 0) {
+            err_set(err, "PLE row %lld out of range", (long long)r->row);
+            r->parts[j] = NULL;
+            return -1;
+        }
     }
     return 0;
+}
+
+static int ple_rows_load(qmodel *m, const int64_t *gids, size_t n, float *out,
+                         err_t *err) {
+    int nhead = (m->cfg.ngram_size - 1) * m->cfg.heads_per_ngram;
+    size_t width = (size_t)(m->cfg.ple_embed_dim / nhead);
+    ple_want *want = xmalloc(n * sizeof(*want));
+    size_t missing = 0;
+    for (size_t i = 0; i < n; i++) {
+        const float *v = cache_get(&m->ple_cache, (uint64_t)gids[i]);
+        if (v) memcpy(out + i * width, v, width * sizeof(float));
+        else want[missing++] = (ple_want){.gid = gids[i], .at = i};
+    }
+    qsort(want, missing, sizeof(*want), compare_want);
+    ple_read *reads = missing ? xmalloc(PLE_BATCH * sizeof(*reads)) : NULL;
+    int status = 0;
+    double started = now_s();
+    for (size_t next = 0; next < missing && !status;) {
+        size_t count = 0;
+        while (count < PLE_BATCH && next < missing && !status) {
+            ple_read *r = &reads[count++];
+            memset(r, 0, sizeof(*r));
+            r->row = want[next].gid;
+            r->first = next;
+            while (next < missing && want[next].gid == want[r->first].gid) next++;
+            r->last = next;
+            status = ple_read_start(m, r, err);
+        }
+        for (size_t i = 0; i < count; i++) {
+            ple_read *r = &reads[i];
+            for (int j = 0; j < 3; j++) {
+                int rc = r->parts[j] && r->jobs[j].out ? io_job_wait(&r->jobs[j]) : 0;
+                if (rc && !status) {
+                    err_set(err, "PLE row read failed: %s", strerror(rc));
+                    status = -1;
+                }
+            }
+            if (!status) {
+                float *v = xmalloc(width * sizeof(float));
+                if (r->parts[1]) {
+                    dequant_raw(r->parts[0], r->parts[1], r->parts[2], r->raw[0], r->raw[1],
+                                r->raw[2], 1, v, m->cfg.ple_group_size);
+                } else {
+                    for (size_t k = 0; k < width; k++)
+                        v[k] = bf16_to_f32(((const uint16_t *)r->raw[0])[k]);
+                }
+                for (size_t k = r->first; k < r->last; k++)
+                    memcpy(out + want[k].at * width, v, width * sizeof(float));
+                m->stats.ple_loads++;
+                m->stats.ple_bytes += width * sizeof(float);
+                if (!cache_put(&m->ple_cache, (uint64_t)want[r->first].gid, v,
+                               width * sizeof(float), 0, 0))
+                    free(v);
+            }
+            free(r->raw[0]);
+        }
+    }
+    m->stats.ple_wait_seconds += now_s() - started;
+    free(reads);
+    free(want);
+    return status;
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,6 +1284,19 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
     (void)g;
 }
 
+// experts are evicted by how often they were routed to, each token counting
+// ROUTE_DECAY_BITS (5%) less than the next
+static void route_record(qmodel *m, int layer, const int *experts, int count) {
+    double now = m->route_clock[layer] += ROUTE_DECAY_BITS;
+    double *heat = m->expert_heat + (size_t)layer * m->cfg.num_experts;
+    for (int i = 0; i < count; i++) {
+        double old = heat[experts[i]];
+        heat[experts[i]] = now + log2(1.0 + exp2(old - now));
+        cache_rescore(&m->expert_cache, ((uint64_t)(uint32_t)layer << 32) | (uint32_t)experts[i],
+                      heat[experts[i]]);
+    }
+}
+
 // run a batch of experts in parallel, cached ones first so they compute while
 // the others are read, and add their weighted outputs to out
 static int experts_forward(qmodel *m, int layer, const expert_layout *layout, const int64_t *ids,
@@ -1262,6 +1346,9 @@ static int experts_forward(qmodel *m, int layer, const expert_layout *layout, co
     for (int i = cached; i < count; i++) {
         if (status || !cache_put(&m->expert_cache, keys[i], tasks[i].block, bytes, 0, 0))
             free(tasks[i].block);
+        else
+            cache_rescore(&m->expert_cache, keys[i],
+                          m->expert_heat[(size_t)layer * m->cfg.num_experts + (uint32_t)keys[i]]);
     }
     m->ix.rows_read += (uint64_t)loading * 9;
     m->stats.expert_loads += (uint64_t)loading;
@@ -1308,6 +1395,7 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
             sum += e;
         }
         for (int s = 0; s < topk; s++) weights[(size_t)t * topk + s] /= sum;
+        route_record(m, (int)(l - m->layers), idx + (size_t)t * topk, topk);
     }
     memset(out, 0, (size_t)n * d * sizeof(float));
     int layer = (int)(l - m->layers);
@@ -1754,9 +1842,12 @@ qmodel *model_load(const char *dir, int io_workers, uint64_t expert_budget,
             goto fail;
         }
     }
-    cache_init(&m->expert_cache, expert_budget, CACHE_POLICY_ADAPTIVE, c->num_layers);
-    cache_init(&m->ple_cache, ple_budget, CACHE_POLICY_ADAPTIVE, 0);
+    cache_init(&m->expert_cache, expert_budget, CACHE_POLICY_SCORE, 0);
+    cache_init(&m->ple_cache, ple_budget, CACHE_POLICY_LRU, 0);
     m->expert_cache.free_value = free;
+    m->route_clock = xcalloc((size_t)c->n_layers, sizeof(double));
+    m->expert_heat = xmalloc((size_t)c->n_layers * c->num_experts * sizeof(double));
+    for (size_t i = 0; i < (size_t)c->n_layers * c->num_experts; i++) m->expert_heat[i] = -INFINITY;
     m->ple_cache.free_value = free;
     // dense weights
     {

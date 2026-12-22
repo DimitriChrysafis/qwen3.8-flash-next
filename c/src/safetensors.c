@@ -52,6 +52,7 @@ static int parse_file(st_index *ix, const char *path, int file_idx, err_t *err) 
         err_set(err, "cannot open %s: %s", path, strerror(errno));
         return -1;
     }
+    fcntl(fd, F_RDAHEAD, 0); // rows are scattered, so readahead only wastes bandwidth
     struct stat st;
     if (fstat(fd, &st) != 0) {
         err_set(err, "cannot stat %s: %s", path, strerror(errno));

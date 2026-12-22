@@ -34,6 +34,7 @@ static uint32_t partition_of(uint64_t key) {
 static double entry_score(const cache_t *c, const cache_entry *e) {
     if (c->policy == CACHE_POLICY_LRU) return 0.0;
     if (c->policy == CACHE_POLICY_LFU) return (double)e->freq;
+    if (c->policy == CACHE_POLICY_SCORE) return e->score;
     return (double)(e->freq + (e->hot ? 4 : 0)) /
            (double)(e->nbytes ? e->nbytes : 1);
 }
@@ -441,6 +442,17 @@ int cache_unpin(cache_t *c, uint64_t key) {
     }
     pthread_mutex_unlock(&c->lock);
     return ok;
+}
+
+int cache_rescore(cache_t *c, uint64_t key, double score) {
+    pthread_mutex_lock(&c->lock);
+    cache_entry *e = find_slot(c, key);
+    if (e) {
+        e->score = score;
+        update_in_heaps(c, e);
+    }
+    pthread_mutex_unlock(&c->lock);
+    return e != NULL;
 }
 
 int cache_mark_hot(cache_t *c, uint64_t key, int hot) {

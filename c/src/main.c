@@ -46,7 +46,7 @@ static void usage(const char *prog) {
             "  --runs N             benchmark runs (default 1)\n"
             "  --expert-budget-gib  expert cache budget (default 8)\n"
             "  --ple-budget-gib     ple cache budget (default 1)\n"
-            "  --io-workers N       disk read threads (default 6)\n"
+            "  --io-workers N       disk read threads (default 12)\n"
             "  --expert-prefetch N  experts to prefetch (default 2)\n"
             "  --ple-prefetch N     ple rows to prefetch (default 8)\n",
             prog);
@@ -59,7 +59,7 @@ static int parse_cli(int argc, char **argv, cli_opts *o) {
     o->temperature = 0.0;
     o->top_p = 1.0;
     o->runs = 1;
-    o->io_workers = 6;
+    o->io_workers = 12;
     o->expert_budget_gib = 8.0;
     o->ple_budget_gib = 1.0;
     o->expert_prefetch = 2;
