@@ -143,9 +143,9 @@ class RouteLookahead:
     def propose(self, layer: int, logits: mx.array) -> None:
         self._pending = (layer, logits)
 
-    def start(self) -> None:
-        if self._pending is not None:
-            mx.async_eval(self._pending[1])
+    def start(self, *others) -> None:
+        pending = () if self._pending is None else (self._pending[1],)
+        mx.async_eval(*pending, *others)
 
     def take(self, layer: int, count: int) -> list[int]:
         pending, self._pending = self._pending, None
