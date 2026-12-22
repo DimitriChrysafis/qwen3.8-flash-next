@@ -466,7 +466,7 @@ class StreamedSparseMoeBlock(nn.Module):
         routed = mx.concatenate(results)[mx.array(inverse)].reshape(-1, self.top_k, x.shape[-1])
         routed = (routed * weights.reshape(-1, self.top_k)[..., None]).sum(1)
         routed = routed.astype(x.dtype).reshape(x.shape)
-        self.store.record_route(self.layer_idx, flat_ids.tolist())
+        self.store.record_route(self.layer_idx, idx_np)
         self.store.prefetch_predictions(self.layer_idx, unique_ids)
         return routed + shared
 

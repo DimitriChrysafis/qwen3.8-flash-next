@@ -32,6 +32,7 @@ class _Entry:
     touched: float
     seq: int = 0
     version: int = 0
+    score: float = 0.0
 
 
 class ExpertCache:
@@ -48,8 +49,8 @@ class ExpertCache:
             raise ValueError("max_items must be positive")
         if max_bytes is not None and max_bytes < 1:
             raise ValueError("max_bytes must be positive")
-        if policy not in {"lru", "lfu", "adaptive"}:
-            raise ValueError("policy must be lru, lfu, or adaptive")
+        if policy not in {"lru", "lfu", "adaptive", "decay"}:
+            raise ValueError("policy must be lru, lfu, adaptive, or decay")
         if partitions is not None and partitions < 1:
             raise ValueError("partitions must be positive")
         self.max_items = max_items
@@ -57,7 +58,9 @@ class ExpertCache:
         self.policy = policy
         self.partitions = partitions
         self._fair_bytes = (
-            max_bytes / partitions if (partitions is not None and max_bytes is not None) else None
+            max_bytes / partitions
+            if partitions is not None and max_bytes is not None and policy != "decay"
+            else None
         )
         self._items: dict[Hashable, _Entry] = {}
         self._partition_usage: dict[Hashable, int] = {}
@@ -76,6 +79,8 @@ class ExpertCache:
             return len(self._items)
 
     def _score(self, entry: _Entry) -> float:
+        if self.policy == "decay":
+            return entry.score
         if self.policy == "lru":
             return 0.0
         if self.policy == "lfu":
@@ -155,6 +160,10 @@ class ExpertCache:
                 if count_miss:
                     self.stats.misses += 1
                 return None
+            if self.policy == "decay":
+                entry.frequency += 1
+                self.stats.hits += 1
+                return entry.value
             self._seq += 1
             entry.frequency += 1
             entry.touched = monotonic()
@@ -165,6 +174,19 @@ class ExpertCache:
                 self._push_heaps(key, entry)
                 self._compact_if_bloated()
             return entry.value
+
+    def rescore(self, key: Hashable, score: float) -> bool:
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is None:
+                return False
+            self._seq += 1
+            entry.score = score
+            entry.version = self._seq
+            if not entry.pinned:
+                self._push_heaps(key, entry)
+                self._compact_if_bloated()
+            return True
 
     def peek(self, key: Hashable) -> Any | None:
         with self._lock:

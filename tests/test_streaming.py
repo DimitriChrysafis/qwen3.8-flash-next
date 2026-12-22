@@ -201,7 +201,14 @@ def test_route_frequency_counts_token_assignments(tmp_path):
     tiny_file(tmp_path)
     index = SafeTensorIndex(tmp_path)
     store = ExpertStore(
-        index, budget_bytes=4096, num_layers=1, num_experts=4, group_size=32, bits=4, prefetch=0
+        index,
+        budget_bytes=4096,
+        num_layers=1,
+        num_experts=4,
+        group_size=32,
+        bits=4,
+        policy="adaptive",
+        prefetch=0,
     )
     store.cache.put((0, 1), object(), 1)
     store.record_route(0, [1, 1, 1, 1, 2])
@@ -344,3 +351,39 @@ def test_row_pool_rejects_out_of_range_slots(tmp_path):
     with pytest.raises(RuntimeError):
         store.slab.pool.load(0, [0], [0])
     store.index.close()
+
+
+def test_decay_policy_evicts_the_stalest_expert(tmp_path):
+    tiny_file(tmp_path)
+    store = expert_store(tmp_path, slots=2, prefetch=0)
+
+    def route(expert, tokens):
+        store.prepare(0, [expert])
+        store.get(0, expert)
+        store.record_route(0, [[expert]] * tokens)
+        store._needed.clear()
+
+    route(0, 5)
+    route(1, 60)
+    route(2, 1)
+    assert store.cache.peek((0, 0)) is None
+    assert store.cache.peek((0, 1)) is not None
+    route(3, 60)
+    assert store.cache.peek((0, 2)) is None
+    assert store.cache.peek((0, 1)) is not None
+    store.close()
+    store.index.close()
+
+
+def test_decay_scores_do_not_depend_on_batching(tmp_path):
+    tiny_file(tmp_path)
+    routes = np.array([[0, 1], [1, 2], [0, 2], [2, 3]])
+    heats = []
+    for chunks in ([routes], [row[None] for row in routes]):
+        store = expert_store(tmp_path, slots=4, prefetch=0)
+        for chunk in chunks:
+            store.record_route(0, chunk)
+        heats.append(store._heat.copy())
+        store.close()
+        store.index.close()
+    np.testing.assert_allclose(*heats)

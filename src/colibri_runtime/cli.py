@@ -85,7 +85,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--ple-budget-gib", type=_positive_float, default=1.0)
     parser.add_argument("--mlx-cache-gib", type=_positive_float, default=1.0)
     parser.add_argument("--mlx-memory-gib", type=_positive_float, default=28.0)
-    parser.add_argument("--cache-policy", choices=["lru", "lfu", "adaptive"], default="adaptive")
+    parser.add_argument(
+        "--cache-policy", choices=["lru", "lfu", "adaptive", "decay"], default="decay"
+    )
     parser.add_argument("--io-workers", type=_positive_int, default=12)
     parser.add_argument("--direct-io", action="store_true")
     parser.add_argument("--expert-prefetch", type=_nonnegative_int, default=2)

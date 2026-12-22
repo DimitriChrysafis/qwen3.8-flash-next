@@ -20,7 +20,7 @@ def load_model(
     path: str | Path,
     expert_budget_bytes: int = 8 << 30,
     ple_budget_bytes: int = 1 << 30,
-    cache_policy: str = "adaptive",
+    cache_policy: str = "decay",
     io_workers: int = 12,
     prefetch_experts: int = 2,
     prefetch_ple: int = 8,
@@ -73,7 +73,7 @@ def load_model(
             rows_per_shard,
             int(ple_q.get("group_size", 32)),
             int(ple_q.get("bits", bits)),
-            cache_policy,
+            "lru" if cache_policy == "decay" else cache_policy,
             prefetch_ple,
         )
         model = Model(args, experts, ple)

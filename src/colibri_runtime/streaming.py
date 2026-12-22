@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import math
 import threading
 import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import Future
 from dataclasses import asdict, dataclass
@@ -20,6 +21,7 @@ ExpertKey = tuple[int, int]
 RowKey = tuple[int, int]
 
 HOT_ROUTES = 4
+DECAY_BITS = -math.log2(0.95)
 LOAD_CHUNK = 32
 
 
@@ -142,7 +144,7 @@ class ExpertStore:
         num_experts: int,
         group_size: int = 64,
         bits: int = 4,
-        policy: str = "adaptive",
+        policy: str = "decay",
         prefetch: int = 2,
         pinned: Iterable[tuple[int, int]] = (),
     ) -> None:
@@ -161,9 +163,9 @@ class ExpertStore:
         self._futures: dict[ExpertKey, ExpertLoad] = {}
         self._future_prefetch: set[ExpertKey] = set()
         self._prefetched_ready: set[ExpertKey] = set()
-        self._freq: defaultdict[int, Counter] = defaultdict(Counter)
-        self._recent: dict[int, tuple[int, ...]] = {}
-        self._transitions: defaultdict[ExpertKey, Counter] = defaultdict(Counter)
+        self._routes = np.zeros((num_layers, num_experts), dtype=np.int64)
+        self._heat = np.full((num_layers, num_experts), -np.inf)
+        self._clock = [0] * num_layers
         self._pinned = {self._validate_key(layer, expert) for layer, expert in pinned}
         self._closed = False
         self._expert_bytes = self._detect_layout()
@@ -320,8 +322,8 @@ class ExpertStore:
             if self._futures.pop(key, None) is None:
                 continue
             value = ExpertSlice(self.slab, slot, self._expert_bytes)
-            hot = self._freq[key[0]][key[1]] >= HOT_ROUTES
-            self.cache.put(key, value, value.nbytes, pin=key in self._pinned, hot=hot)
+            self.cache.put(key, value, value.nbytes, pin=key in self._pinned)
+            self._rank(key, float(self._heat[key]))
             if load.prefetch:
                 self._future_prefetch.discard(key)
                 self._prefetched_ready.add(key)
@@ -376,37 +378,43 @@ class ExpertStore:
             served = {expert for batch in batches.values() for expert in batch}
             remaining = [expert for expert in remaining if expert not in served]
 
-    def record_route(self, layer: int, experts: Iterable[int]) -> None:
+    def record_route(self, layer: int, experts: Any) -> None:
         self._ensure_open()
         layer = self._validate_key(layer, 0)[0]
-        routed = tuple(self._validate_key(layer, expert)[1] for expert in experts)
-        selected = tuple(sorted(set(routed)))
-        for old in self._recent.get(layer, ()):
-            self._transitions[(layer, old)].update(selected)
-        self._freq[layer].update(routed)
-        self._recent[layer] = selected
-        self.stats.routes += len(routed)
-        for expert in selected:
-            self.cache.mark_hot((layer, expert), self._freq[layer][expert] >= HOT_ROUTES)
+        routes = np.atleast_2d(np.asarray(experts, dtype=np.int64))
+        self.stats.routes += routes.size
+        if not routes.size:
+            return
+        if routes.min() < 0 or routes.max() >= self.num_experts:
+            raise IndexError(f"expert outside [0, {self.num_experts})")
+        tokens, width = routes.shape
+        self._routes[layer] += np.bincount(routes.reshape(-1), minlength=self.num_experts)
+        age = np.repeat(np.arange(tokens - 1, -1, -1), width)
+        weights = np.bincount(
+            routes.reshape(-1), np.exp2(-DECAY_BITS * age), minlength=self.num_experts
+        )
+        selected = np.flatnonzero(weights)
+        self._clock[layer] += tokens
+        now = self._clock[layer] * DECAY_BITS
+        heat = np.logaddexp2(self._heat[layer, selected], np.log2(weights[selected]) + now)
+        self._heat[layer, selected] = heat
+        for expert, score in zip(selected.tolist(), heat.tolist(), strict=True):
+            self._rank((layer, expert), score)
+
+    def _rank(self, key: ExpertKey, score: float) -> None:
+        if self.cache.policy == "decay":
+            self.cache.rescore(key, score)
+        elif self.cache.policy == "adaptive":
+            self.cache.mark_hot(key, self._routes[key] >= HOT_ROUTES)
 
     def prefetch_predictions(self, layer: int, selected: Iterable[int]) -> None:
         self._ensure_open()
         layer = self._validate_key(layer, 0)[0]
-        selected = tuple(self._validate_key(layer, expert)[1] for expert in selected)
-        if not self.prefetch_count:
-            return
-        candidates = Counter()
-        for expert in selected:
-            candidates.update(self._transitions[(layer, expert)])
-        if not candidates:
-            candidates.update(self._freq[layer])
-        if layer + 1 < self.num_layers:
-            candidates.update({e: n * 2 for e, n in self._freq[layer + 1].items()})
-        for expert, _ in candidates.most_common(self.prefetch_count):
-            self.request(layer, expert, prefetch=True)
-        if layer + 1 < self.num_layers:
-            for expert, _ in self._freq[layer + 1].most_common(self.prefetch_count):
-                self.request(layer + 1, expert, prefetch=True)
+        if self.prefetch_count and layer + 1 < self.num_layers:
+            counts = self._routes[layer + 1]
+            for expert in np.argsort(-counts, kind="stable")[: self.prefetch_count].tolist():
+                if counts[expert]:
+                    self.request(layer + 1, expert, prefetch=True)
 
     def snapshot(self) -> dict[str, Any]:
         out = asdict(self.stats)
@@ -414,16 +422,14 @@ class ExpertStore:
         out["completed_prefetch"] = sum(self._futures[key].done() for key in self._future_prefetch)
         out["ready_prefetch"] = len(self._prefetched_ready)
         out["prefetch_limit"] = self._max_speculative
-        frequent = Counter(
-            {
-                (layer, expert): count
-                for layer, counts in self._freq.items()
-                for expert, count in counts.items()
-            }
-        )
         out["frequent_experts"] = [
-            {"layer": layer, "expert": expert, "count": count}
-            for (layer, expert), count in frequent.most_common(20)
+            {
+                "layer": flat // self.num_experts,
+                "expert": flat % self.num_experts,
+                "count": int(self._routes.flat[flat]),
+            }
+            for flat in np.argsort(-self._routes, axis=None, kind="stable")[:20].tolist()
+            if self._routes.flat[flat]
         ]
         out["cache"] = self.cache.snapshot()
         return out
