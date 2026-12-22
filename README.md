@@ -28,7 +28,7 @@ Measured on the first 6 of 48 layers with real weights, a 1 GiB expert cache (th
 | --- | --- | --- |
 | Python decode, median per token | 114 to 167 ms | 64 to 107 ms (1.6 to 1.8x) |
 | Python SSD reads per token | 102 MB | 69 MB |
-| C decode, median per token | 577 to 607 ms | 28 to 35 ms |
+| C decode, median per token | 571 to 607 ms | 28 to 35 ms |
 | C prompt | 69 to 74 s | 2.1 to 4.1 s |
 
 What changed in Python:
