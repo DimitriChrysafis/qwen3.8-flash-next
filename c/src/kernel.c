@@ -13,6 +13,8 @@
 #define Q4_CHUNK_MIN (1 << 18)
 #define Q4_UNPACK_MIN 16
 #define Q4_UNPACK_ROWS 64
+#define BF16_CHUNK_MIN (1 << 18)
+#define BF16_DOT_MAX 2
 
 static float sum_squares(const float *x, size_t n) {
     float ss;
@@ -207,9 +209,9 @@ void gemm_fp32(int M, int N, int K, const float *A, const float *W,
 
 // bf16 x fp32 matmul via BNNS (AMX-accelerated on apple silicon)
 // C[M,N] = A[M,K] @ W^T[N,K]
-void gemm_bf16(int M, int N, int K, const float *A, const uint16_t *W,
-               float *C) {
-    if (M <= 0 || N <= 0) return;
+// bf16 x fp32 matmul via BNNS (AMX-accelerated on apple silicon)
+// C[M,N] = A[M,K] @ W^T[N,K]
+static void bnns_bf16(int M, int N, int K, const float *A, const uint16_t *W, float *C) {
     BNNSNDArrayDescriptor iA = {
         .layout = BNNSDataLayoutRowMajorMatrix,
         .data_type = BNNSDataTypeFloat32,
@@ -245,6 +247,54 @@ void gemm_bf16(int M, int N, int K, const float *A, const uint16_t *W,
         fprintf(stderr, "gemm_bf16: BNNSMatMul failed rc=%d\n", rc);
         abort();
     }
+}
+
+typedef struct {
+    int M, N, K, chunk;
+    const float *A;
+    const uint16_t *W;
+    float *C;
+} bf16_job;
+
+static float dot_bf16(const float *x, const uint16_t *w, int n) {
+    float32x4_t sum[4];
+    for (int i = 0; i < 4; i++) sum[i] = vdupq_n_f32(0);
+    int at = 0;
+    for (; at + 16 <= n; at += 16) {
+        uint16x8_t a = vld1q_u16(w + at), b = vld1q_u16(w + at + 8);
+        float32x4_t wide[4] = {vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(a), 16)),
+                               vreinterpretq_f32_u32(vshll_high_n_u16(a, 16)),
+                               vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b), 16)),
+                               vreinterpretq_f32_u32(vshll_high_n_u16(b, 16))};
+        for (int i = 0; i < 4; i++) sum[i] = vfmaq_f32(sum[i], wide[i], vld1q_f32(x + at + i * 4));
+    }
+    float out = vaddvq_f32(vaddq_f32(vaddq_f32(sum[0], sum[1]), vaddq_f32(sum[2], sum[3])));
+    for (; at < n; at++) out += x[at] * bf16_to_f32(w[at]);
+    return out;
+}
+
+static void bf16_rows(void *context, size_t chunk) {
+    const bf16_job *j = context;
+    int first = (int)chunk * j->chunk;
+    int last = first + j->chunk < j->N ? first + j->chunk : j->N;
+    for (int n = first; n < last; n++)
+        for (int m = 0; m < j->M; m++)
+            j->C[(size_t)m * j->N + n] =
+                dot_bf16(j->A + (size_t)m * j->K, j->W + (size_t)n * j->K, j->K);
+}
+
+void gemm_bf16(int M, int N, int K, const float *A, const uint16_t *W, float *C) {
+    if (M <= 0 || N <= 0) return;
+    if (M > BF16_DOT_MAX) {
+        bnns_bf16(M, N, K, A, W, C);
+        return;
+    }
+    int least = BF16_CHUNK_MIN / (M * K) + 1, even = (N + 31) / 32;
+    bf16_job job = {.M = M, .N = N, .K = K, .chunk = even > least ? even : least,
+                    .A = A, .W = W, .C = C};
+    size_t chunks = (size_t)((N + job.chunk - 1) / job.chunk);
+    if (chunks > 1) dispatch_apply_f(chunks, DISPATCH_APPLY_AUTO, &job, bf16_rows);
+    else bf16_rows(&job, 0);
 }
 
 typedef struct {
@@ -364,14 +414,20 @@ static void row_scales(const q4_job *j, int n, float *scales, float *biases) {
     }
 }
 
+// single threaded sgemm for use inside parallel tasks
+static void task_sgemm(int M, int N, int K, const float *A, const float *W, float *C, int stride) {
+    enum BLAS_THREADING before = BLASGetThreading();
+    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, M, N, K, 1, A, K, W, K, 0, C, stride);
+    BLASSetThreading(before);
+}
+
 // decoding a row costs the same for any number of tokens, so larger batches
 // decode a few rows at a time and hand them to sgemm
 static void q4_unpacked(const q4_job *j, int first, int last) {
     int groups = j->K / j->group_size;
     float scales[groups], biases[groups];
     float *dense = xmalloc((size_t)Q4_UNPACK_ROWS * j->K * sizeof(float));
-    enum BLAS_THREADING before = BLASGetThreading();
-    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
     for (int at = first; at < last; at += Q4_UNPACK_ROWS) {
         int rows = last - at < Q4_UNPACK_ROWS ? last - at : Q4_UNPACK_ROWS;
         float *out = dense;
@@ -387,10 +443,8 @@ static void q4_unpacked(const q4_job *j, int first, int last) {
                 }
             }
         }
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, j->M, rows, j->K, 1, j->A, j->K,
-                    dense, j->K, 0, j->C + at, j->N);
+        task_sgemm(j->M, rows, j->K, j->A, dense, j->C + at, j->N);
     }
-    BLASSetThreading(before);
     free(dense);
 }
 
