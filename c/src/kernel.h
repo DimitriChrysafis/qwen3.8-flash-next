@@ -65,10 +65,16 @@ void gemm_fp32(int M, int N, int K, const float *A, const float *W, float *C);
 void gemm_bf16(int M, int N, int K, const float *A, const uint16_t *W,
                float *C);
 
-// C[M,N] = A[M,K] @ W^T[N,K] with 4-bit group-quantized weights
+// C[M,N] = A[M,K] @ W^T[N,K] with 4-bit group-quantized weights.
+// group_size must be a multiple of 32. splits large jobs across threads.
 void gemm_q4(int M, int N, int K, const float *A, const uint32_t *W,
              const float *scales, const float *biases, int group_size,
              float *C);
+
+// same on the calling thread only, with fp32 or bf16 scales and biases
+void gemm_q4_serial(int M, int N, int K, const float *A, const uint32_t *W,
+                    const void *scales, const void *biases, int bf16,
+                    int group_size, float *C);
 
 // ---- conv ----
 

@@ -1,11 +1,15 @@
 #include "kernel.h"
 
 #include <Accelerate/Accelerate.h>
+#include <arm_neon.h>
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "util.h"
+
+#define Q4_THREAD_MIN (1 << 19)
 
 void kernel_rmsnorm(const float *x, const float *w, size_t n, float eps,
                     float *y) {
@@ -227,85 +231,144 @@ void gemm_bf16(int M, int N, int K, const float *A, const uint16_t *W,
     }
 }
 
-void gemm_q4(int M, int N, int K, const float *A, const uint32_t *W,
-             const float *scales, const float *biases, int group_size,
-             float *C) {
-    if (M <= 0 || N <= 0) return;
-    int groups = K / group_size;
-    int words_per_group = group_size / 8;
-    float xsum_stack[512];
-    float *xsum = groups <= 512 ? xsum_stack : xmalloc((size_t)groups * sizeof(float));
-    // block over outputs for register reuse
-    for (int m = 0; m < M; m++) {
-        const float *a = A + (size_t)m * K;
-        for (int g = 0; g < groups; g++) {
-            float s = 0;
-            const float *ag = a + (size_t)g * group_size;
-            for (int i = 0; i < group_size; i++) s += ag[i];
-            xsum[g] = s;
-        }
-        float *c = C + (size_t)m * N;
-        int n = 0;
-        for (; n + 4 <= N; n += 4) {
-            float acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
-            const uint32_t *w0 = W + (size_t)n * (K / 8);
-            const uint32_t *w1 = w0 + (K / 8);
-            const uint32_t *w2 = w1 + (K / 8);
-            const uint32_t *w3 = w2 + (K / 8);
-            const float *s0 = scales + (size_t)n * groups;
-            const float *s1 = s0 + groups;
-            const float *s2 = s1 + groups;
-            const float *s3 = s2 + groups;
-            const float *b0 = biases + (size_t)n * groups;
-            const float *b1 = b0 + groups;
-            const float *b2 = b1 + groups;
-            const float *b3 = b2 + groups;
-            for (int g = 0; g < groups; g++) {
-                float xq0 = 0, xq1 = 0, xq2 = 0, xq3 = 0;
-                const float *ag = a + (size_t)g * group_size;
-                for (int w = 0; w < words_per_group; w++) {
-                    uint32_t v0 = w0[g * words_per_group + w];
-                    uint32_t v1 = w1[g * words_per_group + w];
-                    uint32_t v2 = w2[g * words_per_group + w];
-                    uint32_t v3 = w3[g * words_per_group + w];
-                    for (int i = 0; i < 8; i++) {
-                        float x = ag[w * 8 + i];
-                        xq0 += x * (float)((v0 >> (4 * i)) & 0xF);
-                        xq1 += x * (float)((v1 >> (4 * i)) & 0xF);
-                        xq2 += x * (float)((v2 >> (4 * i)) & 0xF);
-                        xq3 += x * (float)((v3 >> (4 * i)) & 0xF);
-                    }
-                }
-                acc0 += s0[g] * xq0 + b0[g] * xsum[g];
-                acc1 += s1[g] * xq1 + b1[g] * xsum[g];
-                acc2 += s2[g] * xq2 + b2[g] * xsum[g];
-                acc3 += s3[g] * xq3 + b3[g] * xsum[g];
+typedef struct {
+    int M, N, K, group_size, chunk;
+    const float *A, *xsum;
+    const uint32_t *W;
+    const void *scales, *biases;
+    int bf16;
+    float *C;
+} q4_job;
+
+// the values 0..15 as bf16 bytes, so one table lookup widens a nibble
+static const uint8_t NIBBLE_LOW[16] = {0,    0x80, 0,    0x40, 0x80, 0xa0, 0xc0, 0xe0,
+                                       0,    0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70};
+static const uint8_t NIBBLE_HIGH[16] = {0,    0x3f, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40,
+                                        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41};
+
+static inline void widen_q4(const uint8_t *packed, float32x4_t out[8]) {
+    const uint8x16_t low = vld1q_u8(NIBBLE_LOW), high = vld1q_u8(NIBBLE_HIGH);
+    uint8x16_t bytes = vld1q_u8(packed);
+    uint8x16_t even = vandq_u8(bytes, vdupq_n_u8(15));
+    uint8x16_t odd = vshrq_n_u8(bytes, 4);
+    uint8x16_t nibbles[2] = {vzip1q_u8(even, odd), vzip2q_u8(even, odd)};
+    for (int i = 0; i < 2; i++) {
+        uint8x16_t l = vqtbl1q_u8(low, nibbles[i]);
+        uint8x16_t h = vqtbl1q_u8(high, nibbles[i]);
+        uint16x8_t first = vreinterpretq_u16_u8(vzip1q_u8(l, h));
+        uint16x8_t second = vreinterpretq_u16_u8(vzip2q_u8(l, h));
+        out[i * 4] = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(first), 16));
+        out[i * 4 + 1] = vreinterpretq_f32_u32(vshll_high_n_u16(first, 16));
+        out[i * 4 + 2] = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(second), 16));
+        out[i * 4 + 3] = vreinterpretq_f32_u32(vshll_high_n_u16(second, 16));
+    }
+}
+
+// one weight row against m activation rows, decoding the weights once
+static inline __attribute__((always_inline)) void dot_q4(
+    const int m, const float *a, int K, const float *xsum, const uint8_t *w,
+    const float *scales, const float *biases, int groups, int group_size,
+    float *c, int N) {
+    float32x4_t total[4][4];
+    float shift[4] = {0};
+    for (int t = 0; t < m; t++)
+        for (int i = 0; i < 4; i++) total[t][i] = vdupq_n_f32(0);
+    for (int g = 0; g < groups; g++) {
+        float32x4_t sum[4][4];
+        for (int t = 0; t < m; t++)
+            for (int i = 0; i < 4; i++) sum[t][i] = vdupq_n_f32(0);
+        for (int at = 0; at < group_size; at += 32, w += 16) {
+            float32x4_t q[8];
+            widen_q4(w, q);
+            for (int t = 0; t < m; t++) {
+                const float *x = a + (size_t)t * K + (size_t)g * group_size + at;
+                for (int i = 0; i < 8; i++)
+                    sum[t][i % 4] = vfmaq_f32(sum[t][i % 4], q[i], vld1q_f32(x + i * 4));
             }
-            c[n] = acc0;
-            c[n + 1] = acc1;
-            c[n + 2] = acc2;
-            c[n + 3] = acc3;
         }
-        for (; n < N; n++) {
-            float acc = 0;
-            const uint32_t *w = W + (size_t)n * (K / 8);
-            const float *s = scales + (size_t)n * groups;
-            const float *b = biases + (size_t)n * groups;
-            for (int g = 0; g < groups; g++) {
-                float xq = 0;
-                const float *ag = a + (size_t)g * group_size;
-                for (int wd = 0; wd < words_per_group; wd++) {
-                    uint32_t v = w[g * words_per_group + wd];
-                    for (int i = 0; i < 8; i++) {
-                        xq += ag[wd * 8 + i] * (float)((v >> (4 * i)) & 0xF);
-                    }
-                }
-                acc += s[g] * xq + b[g] * xsum[g];
-            }
-            c[n] = acc;
+        for (int t = 0; t < m; t++) {
+            for (int i = 0; i < 4; i++)
+                total[t][i] = vfmaq_n_f32(total[t][i], sum[t][i], scales[g]);
+            shift[t] += biases[g] * xsum[t * groups + g];
         }
     }
-    if (xsum != xsum_stack) free(xsum);
+    for (int t = 0; t < m; t++)
+        c[(size_t)t * N] = shift[t] + vaddvq_f32(vaddq_f32(vaddq_f32(total[t][0], total[t][1]),
+                                                           vaddq_f32(total[t][2], total[t][3])));
+}
+
+static void q4_rows(void *context, size_t chunk) {
+    const q4_job *j = context;
+    int groups = j->K / j->group_size;
+    int first = (int)chunk * j->chunk;
+    int last = first + j->chunk < j->N ? first + j->chunk : j->N;
+    float wide[2 * groups];
+    for (int n = first; n < last; n++) {
+        size_t row = (size_t)n * groups;
+        const float *scales = wide, *biases = wide + groups;
+        if (j->bf16) {
+            const uint16_t *s = (const uint16_t *)j->scales + row;
+            const uint16_t *b = (const uint16_t *)j->biases + row;
+            for (int g = 0; g < groups; g++) {
+                wide[g] = bf16_to_f32(s[g]);
+                wide[groups + g] = bf16_to_f32(b[g]);
+            }
+        } else {
+            scales = (const float *)j->scales + row;
+            biases = (const float *)j->biases + row;
+        }
+        const uint8_t *w = (const uint8_t *)(j->W + (size_t)n * (j->K / 8));
+        for (int m = 0; m < j->M; m += 4) {
+            const float *a = j->A + (size_t)m * j->K;
+            const float *xsum = j->xsum + (size_t)m * groups;
+            float *c = j->C + (size_t)m * j->N + n;
+            switch (j->M - m) {
+#define DOT(count) \
+    dot_q4(count, a, j->K, xsum, w, scales, biases, groups, j->group_size, c, j->N)
+                case 1: DOT(1); break;
+                case 2: DOT(2); break;
+                case 3: DOT(3); break;
+                default: DOT(4);
+#undef DOT
+            }
+        }
+    }
+}
+
+static void run_q4(q4_job *job, int threaded) {
+    if (job->M <= 0 || job->N <= 0) return;
+    if (job->group_size % 32) {
+        fprintf(stderr, "gemm_q4: group size %d is not a multiple of 32\n", job->group_size);
+        abort();
+    }
+    int groups = job->K / job->group_size;
+    float *xsum = xmalloc((size_t)job->M * groups * sizeof(float));
+    for (size_t g = 0; g < (size_t)job->M * groups; g++)
+        vDSP_sve(job->A + g * job->group_size, 1, &xsum[g], (vDSP_Length)job->group_size);
+    job->xsum = xsum;
+    size_t work = (size_t)job->M * job->N * job->K;
+    job->chunk = threaded && work > Q4_THREAD_MIN ? (job->N + 63) / 64 : job->N;
+    size_t chunks = (size_t)((job->N + job->chunk - 1) / job->chunk);
+    if (chunks > 1) {
+        dispatch_apply_f(chunks, DISPATCH_APPLY_AUTO, job, q4_rows);
+    } else {
+        q4_rows(job, 0);
+    }
+    free(xsum);
+}
+
+void gemm_q4(int M, int N, int K, const float *A, const uint32_t *W,
+             const float *scales, const float *biases, int group_size, float *C) {
+    q4_job job = {.M = M, .N = N, .K = K, .group_size = group_size, .A = A, .W = W,
+                  .scales = scales, .biases = biases, .C = C};
+    run_q4(&job, 1);
+}
+
+void gemm_q4_serial(int M, int N, int K, const float *A, const uint32_t *W, const void *scales,
+                    const void *biases, int bf16, int group_size, float *C) {
+    q4_job job = {.M = M, .N = N, .K = K, .group_size = group_size, .A = A, .W = W,
+                  .scales = scales, .biases = biases, .bf16 = bf16, .C = C};
+    run_q4(&job, 0);
 }
 
 void kernel_conv1d_depthwise(const float *x, size_t seq, size_t ch,

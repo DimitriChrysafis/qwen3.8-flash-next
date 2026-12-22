@@ -1,5 +1,6 @@
 #include "model.h"
 
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -410,6 +411,8 @@ int64_t model_eos(const qmodel *m) { return m->cfg.eos_token_id; }
 const qstats *model_stats(const qmodel *m) { return &m->stats; }
 void model_set_tokenizer(qmodel *m, tokenizer *tok) { m->tok = tok; }
 
+#define EXPERT_BATCH 32
+
 // ---------------------------------------------------------------------------
 // expert + ple stores
 
@@ -533,144 +536,77 @@ fail:
     return -1;
 }
 
-// load a set of experts for one layer into the cache. all raw row reads are
-// submitted to the io pool up front so the device sees a deep queue, then
-// each expert is dequantized as its reads complete.
-static int experts_load(qmodel *m, int layer, const int64_t *ids, size_t n,
-                        err_t *err) {
-    char gname[256], uname[256], dname[256];
-    snprintf(gname, sizeof(gname),
-             "model.layers.%d.mlp.switch_mlp.gate_proj.weight", layer);
-    snprintf(uname, sizeof(uname),
-             "model.layers.%d.mlp.switch_mlp.up_proj.weight", layer);
-    snprintf(dname, sizeof(dname),
-             "model.layers.%d.mlp.switch_mlp.down_proj.weight", layer);
-    st_tensor *tg = st_find(&m->ix, gname);
-    st_tensor *tu = st_find(&m->ix, uname);
-    st_tensor *td = st_find(&m->ix, dname);
-    if (!tg || !tu || !td) {
-        err_set(err, "missing expert tensors for layer %d", layer);
-        return -1;
-    }
-    // expert blocks are [n_experts, moe_inter, hidden/8] (down:
-    // [n_experts, hidden, moe_inter/8]); one row dequantizes to a
-    // [moe_inter, hidden] matrix
-    int64_t cols = tg->shape[2] * 8;
-    int64_t moe_inter = tg->shape[1];
-    int64_t dcols = td->shape[2] * 8;
-    int64_t dmoe_inter = td->shape[1];
-    size_t qrow_g = (size_t)(tg->nbytes / (uint64_t)tg->shape[0]);
-    size_t qrow_d = (size_t)(td->nbytes / (uint64_t)td->shape[0]);
-    st_tensor *sg = st_find(&m->ix, gname), *bg = NULL;
-    st_tensor *su = st_find(&m->ix, uname), *bu = NULL;
-    st_tensor *sd = st_find(&m->ix, dname), *bd = NULL;
-    {
-        char buf[256];
-        snprintf(buf, sizeof(buf), "%s", gname);
-        side_name(buf, sizeof(buf), gname, "scales");
-        sg = st_find(&m->ix, buf);
-        side_name(buf, sizeof(buf), gname, "biases");
-        bg = st_find(&m->ix, buf);
-        side_name(buf, sizeof(buf), uname, "scales");
-        su = st_find(&m->ix, buf);
-        side_name(buf, sizeof(buf), uname, "biases");
-        bu = st_find(&m->ix, buf);
-        side_name(buf, sizeof(buf), dname, "scales");
-        sd = st_find(&m->ix, buf);
-        side_name(buf, sizeof(buf), dname, "biases");
-        bd = st_find(&m->ix, buf);
-    }
-    if (!sg || !su || !sd || !bg || !bu || !bd) {
-        err_set(err, "missing expert scales/biases for layer %d", layer);
-        return -1;
-    }
-    size_t srow_g = (size_t)(sg->nbytes / (uint64_t)sg->shape[0]);
-    size_t srow_d = (size_t)(sd->nbytes / (uint64_t)sd->shape[0]);
+// an expert stays packed: gate, up and down, each as q4 words, scales, biases
+typedef struct {
+    st_tensor *parts[9];
+    size_t offset[10];
+    int bf16;
+} expert_layout;
 
-    // collect the experts that are not cached
-    int64_t *pending = xmalloc((size_t)n * sizeof(int64_t));
-    size_t npending = 0;
-    for (size_t i = 0; i < n; i++) {
-        uint64_t key = ((uint64_t)(uint32_t)layer << 32) | (uint32_t)ids[i];
-        if (cache_peek(&m->expert_cache, key)) continue;
-        pending[npending++] = ids[i];
-    }
-    if (!npending) {
-        free(pending);
-        return 0;
-    }
+typedef struct {
+    uint8_t *block;
+    io_job *jobs; // nine reads still filling the block, or NULL when cached
+    int first, count; // span in the token list
+    int status;
+    double ready;
+} expert_task;
 
-    // per-expert raw block: gate q/s/b, up q/s/b, down q/s/b
-    size_t off[9];
-    off[0] = 0;               // gate q
-    off[1] = off[0] + qrow_g; // gate s
-    off[2] = off[1] + srow_g; // gate b
-    off[3] = off[2] + srow_g; // up q
-    off[4] = off[3] + qrow_g; // up s
-    off[5] = off[4] + srow_g; // up b
-    off[6] = off[5] + srow_g; // down q
-    off[7] = off[6] + qrow_d; // down s
-    off[8] = off[7] + srow_d; // down b
-    size_t blk = off[8] + srow_d;
-    io_job *jobs = xcalloc(npending * 9, sizeof(io_job));
-    uint8_t *raw = xmalloc(npending * blk);
-    int64_t *row_of = xmalloc(npending * sizeof(int64_t));
-    for (size_t i = 0; i < npending; i++) {
-        row_of[i] = pending[i];
-        uint8_t *b = raw + i * blk;
-        st_tensor *targs[9] = {tg, sg, bg, tu, su, bu, td, sd, bd};
-        for (int j = 0; j < 9; j++) {
-            if (st_read_rows_async(&m->ix, targs[j], &row_of[i], 1, b + off[j],
-                                   &jobs[i * 9 + j]) != 0) {
-                err_set(err, "expert row submit failed for layer %d", layer);
-                goto fail;
-            }
-        }
-    }
+typedef struct {
+    const expert_layout *layout;
+    expert_task *tasks;
+    const int *tokens;
+    const float *x;
+    float *out; // [listed tokens from first, d]
+    int first, d, inter, group_size;
+} expert_batch;
 
-    for (size_t i = 0; i < npending; i++) {
-        double t0 = now_s();
-        for (int j = 0; j < 9; j++) {
-            int st = io_job_wait(&jobs[i * 9 + j]);
-            if (st) {
-                err_set(err, "expert row read failed for layer %d: %s", layer,
-                        strerror(st));
-                goto fail;
-            }
+static int expert_layout_init(qmodel *m, int layer, expert_layout *e, err_t *err) {
+    static const char *const proj[3] = {"gate", "up", "down"};
+    static const char *const kind[3] = {"weight", "scales", "biases"};
+    e->offset[0] = 0;
+    for (int i = 0; i < 9; i++) {
+        char name[256];
+        snprintf(name, sizeof(name), "model.layers.%d.mlp.switch_mlp.%s_proj.%s", layer,
+                 proj[i / 3], kind[i % 3]);
+        st_tensor *t = e->parts[i] = st_find(&m->ix, name);
+        if (!t) {
+            err_set(err, "missing expert tensor %s", name);
+            return -1;
         }
-        m->ix.rows_read += 9;
-        uint8_t *b = raw + i * blk;
-        float *w = xmalloc((size_t)(cols * moe_inter + dcols * dmoe_inter) * 2 *
-                           sizeof(float));
-        if (dequant_raw(tg, sg, bg, b + off[0], b + off[1], b + off[2], 1, w,
-                        m->cfg.group_size) != 0 ||
-            dequant_raw(tu, su, bu, b + off[3], b + off[4], b + off[5], 1,
-                        w + (size_t)cols * moe_inter, m->cfg.group_size) != 0 ||
-            dequant_raw(td, sd, bd, b + off[6], b + off[7], b + off[8], 1,
-                        w + (size_t)cols * moe_inter * 2,
-                        m->cfg.group_size) != 0) {
-            free(w);
-            goto fail;
-        }
-        double dt = now_s() - t0;
-        m->stats.expert_loads++;
-        m->stats.expert_wait_seconds += dt;
-        uint64_t bytes = (uint64_t)(cols * moe_inter + dcols * dmoe_inter) * 2 * 4;
-        m->stats.expert_bytes += bytes;
-        uint64_t key = ((uint64_t)(uint32_t)layer << 32) | (uint32_t)pending[i];
-        if (!cache_put(&m->expert_cache, key, w, bytes, 0, 0)) free(w);
+        e->offset[i + 1] = e->offset[i] + (size_t)(t->nbytes / (uint64_t)t->shape[0]);
     }
-    free(pending);
-    free(jobs);
-    free(raw);
-    free(row_of);
+    e->bf16 = e->parts[1]->dtype == ST_BF16;
     return 0;
-fail:
-    free(pending);
-    free(jobs);
-    free(raw);
-    free(row_of);
-    return -1;
+}
+
+static void expert_project(const expert_batch *b, const uint8_t *block, int part, int n,
+                           int rows, int cols, const float *x, float *y) {
+    const size_t *offset = b->layout->offset + part * 3;
+    gemm_q4_serial(n, rows, cols, x, (const uint32_t *)(block + offset[0]), block + offset[1],
+                   block + offset[2], b->layout->bf16, b->group_size, y);
+}
+
+static void expert_run(void *context, size_t index) {
+    const expert_batch *b = context;
+    expert_task *task = &b->tasks[index];
+    for (int j = 0; task->jobs && j < 9; j++) {
+        int status = io_job_wait(&task->jobs[j]);
+        if (status) task->status = status;
+    }
+    if (task->jobs) task->ready = now_s();
+    if (task->status) return;
+    int n = task->count, d = b->d, inter = b->inter;
+    float *x = xmalloc((size_t)n * (d + 2 * inter) * sizeof(float));
+    float *gate = x + (size_t)n * d, *up = gate + (size_t)n * inter;
+    for (int i = 0; i < n; i++)
+        memcpy(x + (size_t)i * d, b->x + (size_t)b->tokens[task->first + i] * d,
+               (size_t)d * sizeof(float));
+    expert_project(b, task->block, 0, n, inter, d, x, gate);
+    expert_project(b, task->block, 1, n, inter, d, x, up);
+    kernel_silu(gate, (size_t)n * inter, gate);
+    kernel_mul(gate, up, (size_t)n * inter, gate);
+    expert_project(b, task->block, 2, n, d, inter, gate, b->out + (size_t)(task->first - b->first) * d);
+    free(x);
 }
 
 static int ple_rows_load(qmodel *m, const int64_t *gids, size_t n, float *out,
@@ -1277,6 +1213,65 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
     (void)g;
 }
 
+// run a batch of experts in parallel, cached ones first so they compute while
+// the others are read, and add their weighted outputs to out
+static int experts_forward(qmodel *m, int layer, const expert_layout *layout, const int64_t *ids,
+                           int count, const int *ends, int first, int last, const int *tokens,
+                           const float *share, const float *x, float *out, err_t *err) {
+    int d = m->cfg.hidden_size;
+    size_t bytes = layout->offset[9];
+    expert_task tasks[EXPERT_BATCH];
+    uint64_t keys[EXPERT_BATCH];
+    io_job *jobs = xcalloc((size_t)count * 9, sizeof(io_job));
+    float *results = xmalloc((size_t)(last - first) * d * sizeof(float));
+    int cached = 0, loading = 0, status = 0;
+    double started = now_s();
+    for (int i = 0; i < count; i++) {
+        uint64_t key = ((uint64_t)(uint32_t)layer << 32) | (uint32_t)ids[i];
+        uint8_t *block = cache_get(&m->expert_cache, key);
+        int at = block ? cached++ : count - ++loading;
+        int begin = i ? ends[ids[i - 1]] : first;
+        keys[at] = key;
+        tasks[at] = (expert_task){.block = block, .first = begin, .count = ends[ids[i]] - begin};
+        if (block) continue;
+        tasks[at].block = xmalloc(bytes);
+        tasks[at].jobs = &jobs[at * 9];
+        for (int j = 0; j < 9; j++) {
+            st_read_rows_async(&m->ix, layout->parts[j], &ids[i], 1,
+                               tasks[at].block + layout->offset[j], &tasks[at].jobs[j]);
+        }
+    }
+    expert_batch batch = {.layout = layout, .tasks = tasks, .tokens = tokens, .x = x,
+                          .out = results, .first = first, .d = d,
+                          .inter = m->cfg.moe_intermediate_size, .group_size = m->cfg.group_size};
+    dispatch_apply_f((size_t)count, DISPATCH_APPLY_AUTO, &batch, expert_run);
+    double ready = started;
+    for (int i = cached; i < count; i++) {
+        if (tasks[i].ready > ready) ready = tasks[i].ready;
+        if (tasks[i].status && !status) {
+            status = -1;
+            err_set(err, "expert row read failed for layer %d: %s", layer,
+                    strerror(tasks[i].status));
+        }
+    }
+    for (int i = first; !status && i < last; i++) {
+        const float *result = results + (size_t)(i - first) * d;
+        float *y = out + (size_t)tokens[i] * d;
+        for (int j = 0; j < d; j++) y[j] += share[i] * result[j];
+    }
+    for (int i = cached; i < count; i++) {
+        if (status || !cache_put(&m->expert_cache, keys[i], tasks[i].block, bytes, 0, 0))
+            free(tasks[i].block);
+    }
+    m->ix.rows_read += (uint64_t)loading * 9;
+    m->stats.expert_loads += (uint64_t)loading;
+    m->stats.expert_bytes += (uint64_t)loading * bytes;
+    m->stats.expert_wait_seconds += ready - started;
+    free(jobs);
+    free(results);
+    return status;
+}
+
 // moe. x: [n, d]; out: [n, d]
 static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
                        float *scratch, err_t *err) {
@@ -1292,11 +1287,8 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
     int *tok_ids = idx + (size_t)n * topk;
     float *weights = (float *)(tok_ids + (size_t)n * topk);
     float *logits = weights + (size_t)n * topk;
-    float *x_sel = logits + (size_t)n * n_exp;
-    float *g_out = x_sel + (size_t)n * d;
-    float *u_out = g_out + (size_t)n * moe_inter;
-    float *r_out = u_out + (size_t)n * moe_inter;
-    float *sh = r_out + (size_t)n * d;
+    float *share = logits + (size_t)n * n_exp; // weight of each listed token
+    float *sh = share + (size_t)n * topk;
     float *sh_out = sh + (size_t)n * moe_inter;
     gemm_bf16(n, n_exp, d, x, l->gate->bf16, logits);
     for (int t = 0; t < n; t++) {
@@ -1318,73 +1310,32 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
         for (int s = 0; s < topk; s++) weights[(size_t)t * topk + s] /= sum;
     }
     memset(out, 0, (size_t)n * d * sizeof(float));
-    // unique experts
-    size_t nunique = 0;
-    for (int t = 0; t < n; t++) {
-        for (int s = 0; s < topk; s++) {
-            int64_t e = idx[(size_t)t * topk + s];
-            int seen = 0;
-            for (size_t u = 0; u < nunique; u++) {
-                if (unique[u] == e) { seen = 1; break; }
-            }
-            if (!seen) unique[nunique++] = e;
-        }
-    }
-    if (experts_load(m, l - m->layers, unique, nunique, err) != 0) {
-        return -1;
-    }
-    // per expert: gather tokens and compute
     int layer = (int)(l - m->layers);
-    for (size_t u = 0; u < nunique; u++) {
-        int64_t e = unique[u];
-        uint64_t key = ((uint64_t)(uint32_t)layer << 32) | (uint32_t)e;
-        float *w = cache_get(&m->expert_cache, key);
-        if (!w) {
-            // the unique set exceeded the cache budget and this expert was
-            // evicted before use; load it on demand
-            if (experts_load(m, layer, &e, 1, err) != 0) {
-                return -1;
-            }
-            w = cache_get(&m->expert_cache, key);
-        }
-        if (!w) {
-            err_set(err, "expert %lld vanished from cache", (long long)e);
-            return -1;
-        }
-        // gather tokens routing to this expert
-        size_t ntoks = 0;
-        for (int t = 0; t < n; t++) {
-            for (int s = 0; s < topk; s++) {
-                if (idx[(size_t)t * topk + s] == e) {
-                    tok_ids[ntoks++] = t;
-                    break;
-                }
-            }
-        }
-        if (ntoks == 0) continue;
-        for (size_t i = 0; i < ntoks; i++) {
-            memcpy(x_sel + i * (size_t)d, x + (size_t)tok_ids[i] * d, (size_t)d * sizeof(float));
-        }
-        const float *wg = w;
-        const float *wu = w + (size_t)d * moe_inter;
-        const float *wd = w + (size_t)d * moe_inter * 2;
-        gemm_fp32((int)ntoks, moe_inter, d, x_sel, wg, g_out);
-        gemm_fp32((int)ntoks, moe_inter, d, x_sel, wu, u_out);
-        kernel_silu(g_out, ntoks * (size_t)moe_inter, g_out);
-        kernel_mul(g_out, u_out, ntoks * (size_t)moe_inter, g_out);
-        gemm_fp32((int)ntoks, d, moe_inter, g_out, wd, r_out);
-        for (size_t i = 0; i < ntoks; i++) {
-            int t = tok_ids[i];
-            for (int s = 0; s < topk; s++) {
-                if (idx[(size_t)t * topk + s] == e) {
-                    float wgt = weights[(size_t)t * topk + s];
-                    for (int j = 0; j < d; j++) {
-                        out[(size_t)t * d + j] += wgt * r_out[i * (size_t)d + j];
-                    }
-                }
-            }
-        }
+    expert_layout layout;
+    if (expert_layout_init(m, layer, &layout, err) != 0) return -1;
+    // group the token list by expert
+    int *start = xcalloc((size_t)n_exp + 1, sizeof(int));
+    for (int i = 0; i < n * topk; i++) start[idx[i] + 1]++;
+    int nunique = 0;
+    for (int e = 0; e < n_exp; e++) {
+        if (start[e + 1]) unique[nunique++] = e;
+        start[e + 1] += start[e];
     }
+    for (int i = 0; i < n * topk; i++) {
+        int at = start[idx[i]]++;
+        tok_ids[at] = i / topk;
+        share[at] = weights[i];
+    }
+    int status = 0;
+    for (int from = 0, first = 0; !status && from < nunique; from += EXPERT_BATCH) {
+        int count = nunique - from < EXPERT_BATCH ? nunique - from : EXPERT_BATCH;
+        int last = start[unique[from + count - 1]];
+        status = experts_forward(m, layer, &layout, unique + from, count, start, first, last,
+                                 tok_ids, share, x, out, err);
+        first = last;
+    }
+    free(start);
+    if (status) return -1;
     // shared expert
     {
         float *gatev = sh_out + (size_t)n * d;

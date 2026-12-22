@@ -268,6 +268,40 @@ static void test_gemm_q4(void) {
     free(Wd);
 }
 
+static void test_gemm_q4_shapes(void) {
+    uint64_t st = 43;
+    enum { MAXM = 9, N = 700, K = 512 };
+    float *A = xmalloc(MAXM * K * sizeof(float));
+    uint32_t *W = xmalloc(N * K / 8 * sizeof(uint32_t));
+    float *scales = xmalloc(N * 16 * sizeof(float)), *biases = xmalloc(N * 16 * sizeof(float));
+    uint16_t *s16 = xmalloc(N * 16 * sizeof(uint16_t)), *b16 = xmalloc(N * 16 * sizeof(uint16_t));
+    float *Wd = xmalloc(N * K * sizeof(float));
+    float *C = xmalloc(MAXM * N * sizeof(float)), *ref = xmalloc(MAXM * N * sizeof(float));
+    for (int i = 0; i < MAXM * K; i++) A[i] = frand(&st);
+    for (int i = 0; i < N * K / 8; i++) {
+        W[i] = 0;
+        for (int b = 0; b < 32; b++) W[i] |= (uint32_t)(frand(&st) > 0) << b;
+    }
+    for (int i = 0; i < N * 16; i++) {
+        s16[i] = f32_to_bf16(frand(&st));
+        b16[i] = f32_to_bf16(frand(&st));
+        scales[i] = bf16_to_f32(s16[i]);
+        biases[i] = bf16_to_f32(b16[i]);
+    }
+    for (int group = 32; group <= 128; group *= 2) {
+        kernel_dequant_q4(W, scales, biases, N, K, (size_t)group, Wd);
+        for (int M = 1; M <= MAXM; M++) {
+            gemm_fp32(M, N, K, A, Wd, ref);
+            gemm_q4(M, N, K, A, W, scales, biases, group, C);
+            for (int i = 0; i < M * N; i++) CHECK(fabsf(C[i] - ref[i]) < 2e-3f);
+            gemm_q4_serial(M, N, K, A, W, s16, b16, 1, group, C);
+            for (int i = 0; i < M * N; i++) CHECK(fabsf(C[i] - ref[i]) < 2e-3f);
+        }
+    }
+    free(A); free(W); free(scales); free(biases); free(s16); free(b16);
+    free(Wd); free(C); free(ref);
+}
+
 static void test_conv1d(void) {
     uint64_t st = 41;
     enum { SEQ = 9, CH = 5, K = 4, D = 3 };
@@ -302,6 +336,7 @@ int main(void) {
     RUN_TEST(test_gemm_fp32);
     RUN_TEST(test_gemm_bf16);
     RUN_TEST(test_gemm_q4);
+    RUN_TEST(test_gemm_q4_shapes);
     RUN_TEST(test_conv1d);
     return test_summary("kernel");
 }
