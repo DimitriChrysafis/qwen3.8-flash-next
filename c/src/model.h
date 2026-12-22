@@ -11,7 +11,6 @@
 
 #define QMODEL_MAX_LAYERS 128
 #define QMODEL_MAX_HEADS 64
-#define QMODEL_KV_CAP 2048
 
 typedef struct qmodel qmodel;
 
@@ -31,9 +30,9 @@ void model_free(qmodel *m);
 
 // run the model on `n` tokens (n >= 1). when `decode` is set, the caches are
 // updated incrementally and exactly one token is expected. logits must hold
-// n * vocab floats.
+// keep * vocab floats and receives the last `keep` positions.
 int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
-                  float *logits, err_t *err);
+                  size_t keep, float *logits, err_t *err);
 
 // reset kv and state caches (fresh context)
 void model_reset_caches(qmodel *m);

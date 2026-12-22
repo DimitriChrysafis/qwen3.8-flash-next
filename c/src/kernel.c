@@ -11,10 +11,15 @@
 
 #define Q4_THREAD_MIN (1 << 19)
 
+static float sum_squares(const float *x, size_t n) {
+    float ss;
+    vDSP_svesq(x, 1, &ss, n);
+    return ss;
+}
+
 void kernel_rmsnorm(const float *x, const float *w, size_t n, float eps,
                     float *y) {
-    float ss = 0;
-    for (size_t i = 0; i < n; i++) ss += x[i] * x[i];
+    float ss = sum_squares(x, n);
     float r = 1.0f / sqrtf(ss / (float)n + eps);
     if (w) {
         for (size_t i = 0; i < n; i++) y[i] = x[i] * r * w[i];
@@ -29,25 +34,36 @@ void kernel_rmsnorm_grouped(const float *x, const float *w, size_t n,
     size_t groups_per_row = rows ? groups / rows : groups;
     for (size_t g = 0; g < groups; g++) {
         const float *xg = x + g * group;
-        float ss = 0;
-        for (size_t i = 0; i < group; i++) ss += xg[i] * xg[i];
-        float r = 1.0f / sqrtf(ss / (float)group + eps);
         const float *wg = w ? w + (g % groups_per_row) * group : NULL;
-        for (size_t i = 0; i < group; i++) {
-            y[g * group + i] = xg[i] * r * (wg ? wg[i] : 1.0f);
-        }
+        kernel_rmsnorm(xg, wg, group, eps, y + g * group);
     }
 }
 
+#define EXP_BLOCK 512
+
+// t[i] = 1 + exp(-x[i])
+static void logistic_denominator(const float *x, int n, float *t) {
+    for (int i = 0; i < n; i++) t[i] = -x[i];
+    vvexpf(t, t, &n);
+    for (int i = 0; i < n; i++) t[i] += 1.0f;
+}
+
 void kernel_silu(const float *x, size_t n, float *y) {
-    for (size_t i = 0; i < n; i++) {
-        float v = x[i];
-        y[i] = v / (1.0f + expf(-v));
+    float t[EXP_BLOCK];
+    for (size_t at = 0; at < n; at += EXP_BLOCK) {
+        int len = (int)(n - at < EXP_BLOCK ? n - at : EXP_BLOCK);
+        logistic_denominator(x + at, len, t);
+        for (int i = 0; i < len; i++) y[at + i] = x[at + i] / t[i];
     }
 }
 
 void kernel_sigmoid(const float *x, size_t n, float *y) {
-    for (size_t i = 0; i < n; i++) y[i] = 1.0f / (1.0f + expf(-x[i]));
+    float t[EXP_BLOCK];
+    for (size_t at = 0; at < n; at += EXP_BLOCK) {
+        int len = (int)(n - at < EXP_BLOCK ? n - at : EXP_BLOCK);
+        logistic_denominator(x + at, len, t);
+        for (int i = 0; i < len; i++) y[at + i] = 1.0f / t[i];
+    }
 }
 
 void kernel_add(const float *a, const float *b, size_t n, float *y) {
@@ -63,21 +79,18 @@ void kernel_mul(const float *a, const float *b, size_t n, float *y) {
 }
 
 void kernel_softmax(float *x, size_t n) {
-    float m = x[0];
-    for (size_t i = 1; i < n; i++) if (x[i] > m) m = x[i];
-    float s = 0;
-    for (size_t i = 0; i < n; i++) {
-        x[i] = expf(x[i] - m);
-        s += x[i];
-    }
-    float inv = 1.0f / s;
+    float top, sum;
+    int count = (int)n;
+    vDSP_maxv(x, 1, &top, n);
+    for (size_t i = 0; i < n; i++) x[i] -= top;
+    vvexpf(x, x, &count);
+    vDSP_sve(x, 1, &sum, n);
+    float inv = 1.0f / sum;
     for (size_t i = 0; i < n; i++) x[i] *= inv;
 }
 
 void kernel_l2norm(const float *x, size_t n, float eps, float *y) {
-    float ss = 0;
-    for (size_t i = 0; i < n; i++) ss += x[i] * x[i];
-    float r = 1.0f / sqrtf(ss + eps);
+    float r = 1.0f / sqrtf(sum_squares(x, n) + eps);
     for (size_t i = 0; i < n; i++) y[i] = x[i] * r;
 }
 
@@ -372,16 +385,37 @@ void gemm_q4_serial(int M, int N, int K, const float *A, const uint32_t *W, cons
 }
 
 void kernel_conv1d_depthwise(const float *x, size_t seq, size_t ch,
-                             const uint16_t *w, size_t k, size_t d, float *y) {
-    for (size_t t = 0; t < seq; t++) {
-        for (size_t c = 0; c < ch; c++) {
-            float acc = 0;
-            for (size_t i = 0; i < k; i++) {
-                // tap i covers position t - (k-1-i)*d
-                size_t src = (size_t)((long long)t - (long long)(k - 1 - i) * (long long)d);
-                if (src < seq) acc += x[src * ch + c] * bf16_to_f32(w[c * k + i]);
-            }
-            y[t * ch + c] = acc;
+                             const uint16_t *w, size_t k, size_t d,
+                             size_t first, float *y) {
+    float *taps = xmalloc(k * ch * sizeof(float));
+    for (size_t i = 0; i < k; i++)
+        for (size_t c = 0; c < ch; c++) taps[i * ch + c] = bf16_to_f32(w[c * k + i]);
+    memset(y, 0, (seq - first) * ch * sizeof(float));
+    for (size_t t = first; t < seq; t++) {
+        float *row = y + (t - first) * ch;
+        for (size_t i = 0; i < k; i++) {
+            size_t back = (k - 1 - i) * d;
+            if (back > t) continue;
+            const float *src = x + (t - back) * ch, *tap = taps + i * ch;
+            for (size_t c = 0; c < ch; c++) row[c] += src[c] * tap[c];
         }
+    }
+    free(taps);
+}
+
+void kernel_delta_step(float *state, const float *q, const float *k,
+                       const float *v, float decay, float beta, size_t rows,
+                       size_t cols, float *y) {
+    for (size_t r = 0; r < rows; r++) {
+#pragma clang fp reassociate(on) contract(fast)
+        float *s = state + r * cols;
+        float seen = 0, out = 0;
+        for (size_t i = 0; i < cols; i++) seen += s[i] * k[i];
+        float delta = (v[r] - seen * decay) * beta;
+        for (size_t i = 0; i < cols; i++) {
+            s[i] = s[i] * decay + k[i] * delta;
+            out += s[i] * q[i];
+        }
+        y[r] = out;
     }
 }

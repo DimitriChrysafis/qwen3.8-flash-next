@@ -312,7 +312,7 @@ static void test_conv1d(void) {
         wf[i] = frand(&st);
         w[i] = f32_to_bf16(wf[i]);
     }
-    kernel_conv1d_depthwise(x, SEQ, CH, w, K, D, y);
+    kernel_conv1d_depthwise(x, SEQ, CH, w, K, D, 0, y);
     for (int t = 0; t < SEQ; t++)
         for (int c = 0; c < CH; c++) {
             float acc = 0;
@@ -324,6 +324,29 @@ static void test_conv1d(void) {
             ref[t * CH + c] = acc;
         }
     for (int i = 0; i < SEQ * CH; i++) CHECK(close_enough(y[i], ref[i], 1e-6f));
+    kernel_conv1d_depthwise(x, SEQ, CH, w, K, D, 6, y);
+    for (int i = 0; i < (SEQ - 6) * CH; i++) CHECK(close_enough(y[i], ref[6 * CH + i], 1e-6f));
+}
+
+static void test_delta_step(void) {
+    uint64_t st = 43;
+    enum { ROWS = 7, COLS = 37 };
+    float state[ROWS * COLS], ref[ROWS * COLS], q[COLS], k[COLS], v[ROWS], y[ROWS];
+    for (int i = 0; i < ROWS * COLS; i++) ref[i] = state[i] = frand(&st);
+    for (int i = 0; i < COLS; i++) q[i] = frand(&st), k[i] = frand(&st);
+    for (int i = 0; i < ROWS; i++) v[i] = frand(&st);
+    float decay = 0.9f, beta = 0.3f;
+    kernel_delta_step(state, q, k, v, decay, beta, ROWS, COLS, y);
+    for (int r = 0; r < ROWS; r++) {
+        float seen = 0, out = 0;
+        for (int i = 0; i < COLS; i++) seen += (ref[r * COLS + i] *= decay) * k[i];
+        for (int i = 0; i < COLS; i++) {
+            ref[r * COLS + i] += k[i] * (v[r] - seen) * beta;
+            out += ref[r * COLS + i] * q[i];
+        }
+        CHECK(close_enough(y[r], out, 1e-5f));
+    }
+    for (int i = 0; i < ROWS * COLS; i++) CHECK(close_enough(state[i], ref[i], 1e-5f));
 }
 
 int main(void) {
@@ -338,5 +361,6 @@ int main(void) {
     RUN_TEST(test_gemm_q4);
     RUN_TEST(test_gemm_q4_shapes);
     RUN_TEST(test_conv1d);
+    RUN_TEST(test_delta_step);
     return test_summary("kernel");
 }

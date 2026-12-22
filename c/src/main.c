@@ -317,7 +317,7 @@ int main(int argc, char **argv) {
     }
     free(rendered);
 
-    float *logits = xmalloc((size_t)n_ids * vocab * sizeof(float));
+    float *logits = xmalloc((size_t)vocab * sizeof(float));
     uint64_t rng = o.seed;
     double prefill_seconds = 0, gen_seconds = 0;
     int gen_tokens = 0;
@@ -327,7 +327,7 @@ int main(int argc, char **argv) {
     for (int r = 0; r < runs; r++) {
         model_reset_caches(m);
         double t1 = now_s();
-        if (model_forward(m, ids, (size_t)n_ids, 0, logits, &err) != 0) {
+        if (model_forward(m, ids, (size_t)n_ids, 0, 1, logits, &err) != 0) {
             fprintf(stderr, "prefill failed: %s\n", err.msg);
             return 1;
         }
@@ -338,7 +338,7 @@ int main(int argc, char **argv) {
         for (int step = 0; step < o.max_tokens; step++) {
             int64_t token;
             if (step == 0) {
-                token = sample_token(logits + (int64_t)(n_ids - 1) * vocab, vocab,
+                token = sample_token(logits, vocab,
                                      o.temperature, o.top_p, &rng);
             } else {
                 token = sample_token(dlogits, vocab, o.temperature, o.top_p, &rng);
@@ -347,7 +347,7 @@ int main(int argc, char **argv) {
             gen_tokens++;
             if (token == eos || token == chat_stop) break;
             if (step + 1 < o.max_tokens) {
-                if (model_forward(m, &token, 1, 1, dlogits, &err) != 0) {
+                if (model_forward(m, &token, 1, 1, 1, dlogits, &err) != 0) {
                     fprintf(stderr, "decode failed: %s\n", err.msg);
                     return 1;
                 }

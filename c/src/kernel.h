@@ -80,8 +80,17 @@ void gemm_q4_serial(int M, int N, int K, const float *A, const uint32_t *W,
 
 // depthwise conv1d, groups = channels, kernel k, dilation d.
 // x: [seq, ch]; w: [ch, k] bf16 (one weight per channel per tap);
-// out: [seq, ch]; output[t] = sum_{i=0}^{k-1} w[c][i] * x[t - (k-1-i)*d]
+// out: [seq - first, ch]; output[t - first] = sum_{i=0}^{k-1} w[c][i] * x[t - (k-1-i)*d]
 void kernel_conv1d_depthwise(const float *x, size_t seq, size_t ch,
-                             const uint16_t *w, size_t k, size_t d, float *y);
+                             const uint16_t *w, size_t k, size_t d,
+                             size_t first, float *y);
+
+// ---- recurrence ----
+
+// one gated delta rule step on state [rows, cols]:
+// state = decay * state + beta * (v - decay * state @ k) k^T; y = state @ q
+void kernel_delta_step(float *state, const float *q, const float *k,
+                       const float *v, float decay, float beta, size_t rows,
+                       size_t cols, float *y);
 
 #endif

@@ -1,5 +1,7 @@
 #include "model.h"
 
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <math.h>
 #include <pthread.h>
@@ -337,8 +339,8 @@ typedef struct {
     mweight *ple_key, *ple_val, *ple_conv1d;
     const float *ple_norm_key, *ple_norm_query, *ple_norm_conv;
     // caches
-    float *k_cache, *v_cache, *idx_keys;
-    int kv_len, idx_len;
+    float *k_cache, *v_cache, *idx_keys, *idx_blocks;
+    int kv_len, kv_cap;
     float *conv_state, *rec_state, *ple_state;
     int64_t prev_ctx[2];
     int has_prev;
@@ -368,6 +370,7 @@ static void qlayer_free(qlayer *l) {
     free(l->k_cache);
     free(l->v_cache);
     free(l->idx_keys);
+    free(l->idx_blocks);
     free(l->conv_state);
     free(l->rec_state);
     free(l->ple_state);
@@ -400,7 +403,6 @@ void model_reset_caches(qmodel *m) {
     for (int i = 0; i < m->n_layers; i++) {
         qlayer *l = &m->layers[i];
         l->kv_len = 0;
-        l->idx_len = 0;
         l->has_prev = 0;
         l->prev_ctx[0] = m->cfg.eos_token_id;
         l->prev_ctx[1] = m->cfg.eos_token_id;
@@ -802,352 +804,248 @@ static void gated_residual(const float *x, const float *hc_norm,
     
 }
 
+static void dump_floats(const char *name, int n, const float *x, size_t count) {
+    const char *dir = getenv("QWEN_DUMP_DIR");
+    if (!dir) return;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s_n%d.bin", dir, name, n);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(x, sizeof(float), count, f);
+    fclose(f);
+}
+
+static void kv_reserve(const qcfg *c, qlayer *l, int rows) {
+    if (rows <= l->kv_cap) return;
+    int cap = l->kv_cap ? l->kv_cap : 256;
+    while (cap < rows) cap *= 2;
+    size_t kv_row = (size_t)c->num_kv_heads * c->head_dim * sizeof(float);
+    size_t idx_row = (size_t)c->indexer_head_dim * sizeof(float);
+    l->k_cache = xrealloc(l->k_cache, (size_t)cap * kv_row);
+    l->v_cache = xrealloc(l->v_cache, (size_t)cap * kv_row);
+    l->idx_keys = xrealloc(l->idx_keys, (size_t)cap * idx_row);
+    l->idx_blocks = xrealloc(l->idx_blocks, (size_t)(cap / c->indexer_compress_ratio + 1) * idx_row);
+    l->kv_cap = cap;
+}
+
+static void rope_tables(const qcfg *c, int half, int first, int step, int count,
+                        float *cos_out, float *sin_out) {
+    for (int i = 0; i < half; i++) {
+        float inv = powf(c->rope_theta, -(2.0f * i) / (2 * half));
+        for (int t = 0; t < count; t++) {
+            float angle = (float)(first + t * step) * inv;
+            cos_out[(size_t)t * half + i] = cosf(angle);
+            sin_out[(size_t)t * half + i] = sinf(angle);
+        }
+    }
+}
+
+// mean of each block of raw indexer keys, normalized and rotated to the block start
+static void index_blocks(const qcfg *c, qlayer *l, int half, int first, int last) {
+    if (last <= first) return;
+    int dim = c->indexer_head_dim, ratio = c->indexer_compress_ratio;
+    float *tables = xmalloc((size_t)(last - first) * half * 2 * sizeof(float));
+    float *sines = tables + (size_t)(last - first) * half;
+    rope_tables(c, half, first * ratio, ratio, last - first, tables, sines);
+    for (int b = first; b < last; b++) {
+        const float *raw = l->idx_keys + (size_t)b * ratio * dim;
+        float *block = l->idx_blocks + (size_t)b * dim;
+        for (int i = 0; i < dim; i++) {
+            float acc = 0;
+            for (int j = 0; j < ratio; j++) acc += raw[(size_t)j * dim + i];
+            block[i] = acc / ratio;
+        }
+        kernel_rmsnorm(block, l->idx_k_norm, (size_t)dim, 1e-6f, block);
+    }
+    kernel_rope_partial_rows(l->idx_blocks + (size_t)first * dim, (size_t)(last - first),
+                             (size_t)dim, (size_t)half * 2, tables, sines,
+                             l->idx_blocks + (size_t)first * dim);
+    free(tables);
+}
+
+typedef struct {
+    int start, end;
+} key_span;
+
+typedef struct {
+    const qcfg *c;
+    const qlayer *l;
+    const float *q;     // [n, h*hd]
+    const float *idx_q; // [n, idx_heads*idx_dim]
+    float *q_gate;      // [n, h, 2*hd]
+    float *out;         // [n, h*hd]
+    key_span *spans;    // [n, max_spans]
+    int *span_counts;   // [n]
+    int offset, max_spans;
+} attn_job;
+
+// keys token t may attend to: its best indexer blocks plus its own partial block
+static void attn_select(void *ctx, size_t t) {
+    attn_job *job = ctx;
+    const qcfg *c = job->c;
+    int ratio = c->indexer_compress_ratio, dim = c->indexer_head_dim;
+    int topk = c->indexer_budget / ratio;
+    int end = job->offset + (int)t + 1;
+    int visible = end / ratio;
+    key_span *spans = job->spans + t * job->max_spans;
+    if (visible <= topk) {
+        spans[0] = (key_span){0, end};
+        job->span_counts[t] = 1;
+        return;
+    }
+    float *score = xcalloc((size_t)visible * 2, sizeof(float));
+    float *dot = score + visible;
+    const float *q = job->idx_q + t * c->indexer_n_heads * dim;
+    for (int h = 0; h < c->indexer_n_heads; h++) {
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, visible, dim, 1, job->l->idx_blocks, dim,
+                    q + (size_t)h * dim, 1, 0, dot, 1);
+        for (int b = 0; b < visible; b++) score[b] += dot[b] > 0 ? dot[b] : 0;
+    }
+    int *top = xmalloc((size_t)topk * sizeof(int));
+    kernel_topk_indices(score, (size_t)visible, (size_t)topk, top);
+    uint8_t *keep = xcalloc((size_t)visible + 1, 1);
+    for (int i = 0; i < topk; i++) keep[top[i]] = 1;
+    keep[visible] = end > visible * ratio;
+    int count = 0;
+    for (int b = 0; b <= visible; b++) {
+        if (!keep[b]) continue;
+        int first = b * ratio, last = b < visible ? first + ratio : end;
+        if (count && spans[count - 1].end == first) spans[count - 1].end = last;
+        else spans[count++] = (key_span){first, last};
+    }
+    job->span_counts[t] = count;
+    free(keep);
+    free(top);
+    free(score);
+}
+
+static void attn_head(void *ctx, size_t i) {
+    attn_job *job = ctx;
+    const qcfg *c = job->c;
+    size_t t = i / c->num_attn_heads, head = i % c->num_attn_heads;
+    size_t dim = c->head_dim, row = c->num_kv_heads * dim;
+    size_t kv_head = head / (c->num_attn_heads / c->num_kv_heads);
+    const float *keys = job->l->k_cache + kv_head * dim;
+    const float *values = job->l->v_cache + kv_head * dim;
+    const key_span *spans = job->spans + t * job->max_spans;
+    int count = job->span_counts[t];
+    size_t total = 0;
+    for (int s = 0; s < count; s++) total += (size_t)(spans[s].end - spans[s].start);
+    float *weights = xmalloc(total * sizeof(float));
+    float *at = weights;
+    for (int s = 0; s < count; s++) {
+        int len = spans[s].end - spans[s].start;
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, len, (int)dim, 1.0f / sqrtf((float)dim),
+                    keys + spans[s].start * row, (int)row, job->q + i * dim, 1, 0, at, 1);
+        at += len;
+    }
+    kernel_softmax(weights, total);
+    float *out = job->out + i * dim;
+    memset(out, 0, dim * sizeof(float));
+    at = weights;
+    for (int s = 0; s < count; s++) {
+        int len = spans[s].end - spans[s].start;
+        cblas_sgemv(CblasRowMajor, CblasTrans, len, (int)dim, 1,
+                    values + spans[s].start * row, (int)row, at, 1, 1, out, 1);
+        at += len;
+    }
+    free(weights);
+    float *gate = job->q_gate + (i * 2 + 1) * dim;
+    kernel_sigmoid(gate, dim, gate);
+    kernel_mul(out, gate, dim, out);
+}
+
 // full attention with QSA indexer. x: [n, d]; out: [n, d]
 static void attention_forward(qmodel *m, qlayer *l, const float *x, int n,
-                              int offset, float *out, float *scratch) {
+                              float *out, float *scratch) {
     qcfg *c = &m->cfg;
     int d = c->hidden_size;
-    int h = c->num_attn_heads;
-    int hd = c->head_dim;
-    int kvh = c->num_kv_heads;
-    // --- indexer ---
-    float *qk = scratch;                       // [n, idx_heads*idx_hd + idx_hd]
-    float *q_ = qk + (size_t)n * (c->indexer_n_heads * c->indexer_head_dim + c->indexer_head_dim);
-    int idx_out = c->indexer_n_heads * c->indexer_head_dim;
-    gemm_bf16(n, idx_out + c->indexer_head_dim, d, x, l->idx_qk->bf16, qk);
-    
-    // append raw_k to indexer key cache (raw_k is per-token at stride
-    // idx_out + indexer_head_dim, not contiguous)
-    float *rawk = qk + idx_out;
-    if (l->idx_len + n > QMODEL_KV_CAP) {
-        // drop oldest
-        int drop = l->idx_len + n - QMODEL_KV_CAP;
-        memmove(l->idx_keys, l->idx_keys + drop * c->indexer_head_dim,
-                (size_t)(l->idx_len - drop) * c->indexer_head_dim * sizeof(float));
-        l->idx_len -= drop;
-    }
+    int h = c->num_attn_heads, hd = c->head_dim, kvh = c->num_kv_heads;
+    int half = (int)(hd * c->partial_rotary_factor) / 2;
+    int ihd = c->indexer_head_dim, idx_out = c->indexer_n_heads * ihd;
+    int offset = l->kv_len, total = offset + n;
+    kv_reserve(c, l, total);
+
+    float *qk = scratch;                                  // [n, idx_out + ihd]
+    float *idx_q = qk + (size_t)n * (idx_out + ihd);      // [n, idx_out]
+    float *q_gate = idx_q + (size_t)n * idx_out;          // [n, h, 2*hd]
+    float *q = q_gate + (size_t)n * h * hd * 2;           // [n, h*hd]
+    float *attn_out = q + (size_t)n * h * hd;             // [n, h*hd]
+    float *rope_cos = attn_out + (size_t)n * h * hd;      // [n, half]
+    float *rope_sin = rope_cos + (size_t)n * half;        // [n, half]
+    float *k = l->k_cache + (size_t)offset * kvh * hd;
+    rope_tables(c, half, offset, 1, n, rope_cos, rope_sin);
+
+    gemm_bf16(n, idx_out + ihd, d, x, l->idx_qk->bf16, qk);
+    linear_forward(l->q_proj, n, h * hd * 2, d, x, q_gate, 64);
+    linear_forward(l->k_proj, n, kvh * hd, d, x, k, 64);
+    linear_forward(l->v_proj, n, kvh * hd, d, x, l->v_cache + (size_t)offset * kvh * hd, 64);
+    dump_floats("attn_qraw", n, q_gate, (size_t)n * h * hd * 2);
+
     for (int t = 0; t < n; t++) {
-        memcpy(l->idx_keys + (size_t)(l->idx_len + t) * c->indexer_head_dim,
-               rawk + (size_t)t * (idx_out + c->indexer_head_dim),
-               (size_t)c->indexer_head_dim * sizeof(float));
+        const float *cs = rope_cos + (size_t)t * half, *sn = rope_sin + (size_t)t * half;
+        const float *raw = qk + (size_t)t * (idx_out + ihd);
+        float *iq = idx_q + (size_t)t * idx_out;
+        for (int hh = 0; hh < c->indexer_n_heads; hh++)
+            kernel_rmsnorm(raw + (size_t)hh * ihd, l->idx_q_norm, (size_t)ihd, 1e-6f,
+                           iq + (size_t)hh * ihd);
+        kernel_rope_partial(iq, (size_t)c->indexer_n_heads, (size_t)ihd, (size_t)half * 2, cs, sn, iq);
+        memcpy(l->idx_keys + (size_t)(offset + t) * ihd, raw + idx_out, (size_t)ihd * sizeof(float));
+
+        float *qt = q + (size_t)t * h * hd;
+        for (int hh = 0; hh < h; hh++)
+            kernel_rmsnorm(q_gate + ((size_t)t * h + hh) * hd * 2, l->q_norm, (size_t)hd, 1e-6f,
+                           qt + (size_t)hh * hd);
+        kernel_rope_partial(qt, (size_t)h, (size_t)hd, (size_t)half * 2, cs, sn, qt);
+        float *kt = k + (size_t)t * kvh * hd;
+        for (int hh = 0; hh < kvh; hh++)
+            kernel_rmsnorm(kt + (size_t)hh * hd, l->k_norm, (size_t)hd, 1e-6f, kt + (size_t)hh * hd);
+        kernel_rope_partial(kt, (size_t)kvh, (size_t)hd, (size_t)half * 2, cs, sn, kt);
     }
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/idx_keys_n%zu.bin", dd, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(l->idx_keys, sizeof(float), (size_t)(l->idx_len + n) * c->indexer_head_dim, f);
-                fclose(f);
-            }
-        }
-    }
-    int kv_len = l->idx_len + n;
-    l->idx_len = kv_len;
-    // q/k projections
-    float *qbuf = q_ + (size_t)n * (idx_out + c->indexer_head_dim); // [n, h*hd*2]
-    float *kbuf = qbuf + (size_t)n * h * hd * 2;                    // [n, kvh*hd]
-    float *vbuf = kbuf + (size_t)n * kvh * hd;                      // [n, kvh*hd]
-    float *scores = vbuf + (size_t)n * kvh * hd;                    // [n, h, kv_len]
-    float *attn_out = scores + (size_t)n * h * kv_len;              // [n, h*hd]
-    linear_forward(l->q_proj, n, h * hd * 2, d, x, qbuf, 64);
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/attn_qraw_n%zu.bin", dd, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(qbuf, sizeof(float), (size_t)n * h * hd * 2, f);
-                fclose(f);
-            }
-        }
-    }
-    linear_forward(l->k_proj, n, kvh * hd, d, x, kbuf, 64);
-    linear_forward(l->v_proj, n, kvh * hd, d, x, vbuf, 64);
-    // append v to cache (k is cached after norm+rope below)
-    if (l->kv_len + n > QMODEL_KV_CAP) {
-        int drop = l->kv_len + n - QMODEL_KV_CAP;
-        memmove(l->v_cache, l->v_cache + (size_t)drop * kvh * hd, (size_t)(l->kv_len - drop) * kvh * hd * sizeof(float));
-        l->kv_len -= drop;
-    }
-    memcpy(l->v_cache + (size_t)l->kv_len * kvh * hd, vbuf, (size_t)n * kvh * hd * sizeof(float));
-    int kv_total = l->kv_len + n;
-    l->kv_len = kv_total;
-    
-    // q/k norms and rope
-    float *q_normed = attn_out; // reuse [n, h*hd]
-    float *k_normed = q_normed + (size_t)n * h * hd; // [n, kvh*hd]
-    float *rope_cos = k_normed + (size_t)n * kvh * hd; // [max(n, kv_len)]
-    float *rope_sin = rope_cos + QMODEL_KV_CAP;
-    int rot_dim = (int)(hd * c->partial_rotary_factor);
-    // build cos/sin for positions offset..offset+n-1
-    {
-        float *inv = xmalloc((size_t)(rot_dim / 2) * sizeof(float));
-        for (int i = 0; i < rot_dim / 2; i++) {
-            inv[i] = powf(c->rope_theta, -(2.0f * i) / rot_dim);
-        }
-        for (int t = 0; t < n; t++) {
-            int64_t pos = offset + t;
-            for (int i = 0; i < rot_dim / 2; i++) {
-                float ang = (float)pos * inv[i];
-                rope_cos[t * (rot_dim / 2) + i] = cosf(ang);
-                rope_sin[t * (rot_dim / 2) + i] = sinf(ang);
-            }
-        }
-        free(inv);
-    }
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/rope_cs_n%zu.bin", dd, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(rope_cos, sizeof(float), (size_t)n * (rot_dim / 2), f);
-                fwrite(rope_sin, sizeof(float), (size_t)n * (rot_dim / 2), f);
-                fclose(f);
-            }
-        }
-    }
-    for (int t = 0; t < n; t++) {
-        const float *qrow = qbuf + (size_t)t * h * hd * 2;
-        float *qrow_n = q_normed + (size_t)t * h * hd;
-        for (int hh = 0; hh < h; hh++) {
-            kernel_rmsnorm(qrow + (size_t)hh * hd * 2, l->q_norm, (size_t)hd, 1e-6f, qrow_n + (size_t)hh * hd);
-        }
-        kernel_rope_partial(qrow_n, h, hd, (size_t)rot_dim, rope_cos + (size_t)t * (rot_dim / 2), rope_sin + (size_t)t * (rot_dim / 2), qrow_n);
-        const float *krow = kbuf + (size_t)t * kvh * hd;
-        float *krow_n = k_normed + (size_t)t * kvh * hd;
-        for (int hh = 0; hh < kvh; hh++) {
-            kernel_rmsnorm(krow + (size_t)hh * hd, l->k_norm, (size_t)hd, 1e-6f, krow_n + (size_t)hh * hd);
-        }
-        kernel_rope_partial(krow_n, kvh, hd, (size_t)rot_dim, rope_cos + (size_t)t * (rot_dim / 2), rope_sin + (size_t)t * (rot_dim / 2), krow_n);
-    }
-    memcpy(l->k_cache + (size_t)(l->kv_len - n) * kvh * hd, k_normed,
-           (size_t)n * kvh * hd * sizeof(float));
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/attn_qk_n%zu.bin", dd, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(q_normed, sizeof(float), (size_t)n * h * hd, f);
-                fwrite(k_normed, sizeof(float), (size_t)n * kvh * hd, f);
-                fclose(f);
-            }
-        }
-    }
-    
-    // scores: [n, h, kv_total] with causal mask and sparse indexer mask
-    for (int t = 0; t < n; t++) {
-        for (int hh = 0; hh < h; hh++) {
-            int kh = hh % kvh;
-            const float *qrow = q_normed + ((size_t)t * h + hh) * hd;
-            const float *kbase = l->k_cache + (size_t)kh * hd;
-            float *srow = scores + ((size_t)t * h + hh) * kv_total;
-            for (int kk = 0; kk < kv_total; kk++) {
-                const float *krow = kbase + (size_t)kk * kvh * hd;
-                float acc = 0;
-                for (int i = 0; i < hd; i++) acc += qrow[i] * krow[i];
-                srow[kk] = acc * (1.0f / sqrtf((float)hd));
-                // causal
-                if (kk > offset + t) srow[kk] = -INFINITY;
-            }
-        }
-    }
-    // sparse indexer mask (only when kv_total > budget)
-    if (kv_total > c->indexer_budget) {
-        // compute sparse mask per token and apply
-        int compress = c->indexer_compress_ratio;
-        int n_blocks = kv_total / compress;
-        int block_topk = c->indexer_budget / compress;
-        float *pooled = xmalloc((size_t)n_blocks * c->indexer_head_dim * sizeof(float));
-        for (int b = 0; b < n_blocks; b++) {
-            const float *block = l->idx_keys + (size_t)b * compress * c->indexer_head_dim;
-            float *p = pooled + (size_t)b * c->indexer_head_dim;
-            for (int i = 0; i < c->indexer_head_dim; i++) {
-                float acc = 0;
-                for (int j = 0; j < compress; j++) acc += block[(size_t)j * c->indexer_head_dim + i];
-                p[i] = acc / compress;
-            }
-            kernel_rmsnorm(p, l->idx_k_norm, (size_t)c->indexer_head_dim, 1e-6f, p);
-        }
-        // rope pooled at block starts and q
-        float *bcos = xmalloc((size_t)n_blocks * (rot_dim / 2) * sizeof(float));
-        float *bsin = xmalloc((size_t)n_blocks * (rot_dim / 2) * sizeof(float));
-        {
-            float *inv = xmalloc((size_t)(rot_dim / 2) * sizeof(float));
-            for (int i = 0; i < rot_dim / 2; i++) inv[i] = powf(c->rope_theta, -(2.0f * i) / rot_dim);
-            for (int b = 0; b < n_blocks; b++) {
-                for (int i = 0; i < rot_dim / 2; i++) {
-                    float a = (float)(b * compress) * inv[i];
-                    bcos[b * (rot_dim / 2) + i] = cosf(a);
-                    bsin[b * (rot_dim / 2) + i] = sinf(a);
-                }
-            }
-            free(inv);
-        }
-        {
-            const char *dd = getenv("QWEN_DUMP_DIR");
-            if (dd) {
-                char path[1024];
-                snprintf(path, sizeof(path), "%s/idx_bcos_n%zu.bin", dd, (size_t)n);
-                FILE *f = fopen(path, "wb");
-                if (f) {
-                    fwrite(bcos, sizeof(float), (size_t)n_blocks * (rot_dim / 2), f);
-                    fwrite(bsin, sizeof(float), (size_t)n_blocks * (rot_dim / 2), f);
-                    fclose(f);
-                }
-            }
-        }
-        kernel_rope_partial_rows(pooled, (size_t)n_blocks, (size_t)c->indexer_head_dim, (size_t)rot_dim, bcos, bsin, pooled);
-        float *qscore = xmalloc((size_t)c->indexer_n_heads * c->indexer_head_dim * sizeof(float));
-        float *bscores = xmalloc((size_t)n_blocks * sizeof(float));
-        int *top = xmalloc((size_t)block_topk * sizeof(int));
-        for (int t = 0; t < n; t++) {
-            // q indexer: [n, idx_heads, idx_hd] from qk
-            for (int hh = 0; hh < c->indexer_n_heads; hh++) {
-                kernel_rmsnorm(qk + (size_t)t * (idx_out + c->indexer_head_dim) + (size_t)hh * c->indexer_head_dim,
-                               l->idx_q_norm,
-                               (size_t)c->indexer_head_dim, 1e-6f,
-                               qscore + (size_t)hh * c->indexer_head_dim);
-            }
-            kernel_rope_partial(qscore, c->indexer_n_heads, (size_t)c->indexer_head_dim, (size_t)rot_dim, rope_cos + (size_t)t * (rot_dim / 2), rope_sin + (size_t)t * (rot_dim / 2), qscore);
-        {
-            const char *dd = getenv("QWEN_DUMP_DIR");
-            if (dd) {
-                char path[1024];
-                snprintf(path, sizeof(path), "%s/idx_q_t%d_n%zu.bin", dd, t, (size_t)n);
-                FILE *f = fopen(path, "wb");
-                if (f) {
-                    fwrite(qscore, sizeof(float), (size_t)c->indexer_n_heads * c->indexer_head_dim, f);
-                    fclose(f);
-                }
-                snprintf(path, sizeof(path), "%s/idx_pooled_n%zu.bin", dd, (size_t)n);
-                f = fopen(path, "wb");
-                if (f) {
-                    fwrite(pooled, sizeof(float), (size_t)n_blocks * c->indexer_head_dim, f);
-                    fclose(f);
-                }
-            }
-        }
-            // scores over blocks
-            float *bscores = xmalloc((size_t)n_blocks * sizeof(float));
-            for (int b = 0; b < n_blocks; b++) {
-                float acc = 0;
-                const float *pb = pooled + (size_t)b * c->indexer_head_dim;
-                for (int hh = 0; hh < c->indexer_n_heads; hh++) {
-                    const float *qq = qscore + (size_t)hh * c->indexer_head_dim;
-                    float dot = 0;
-                    for (int i = 0; i < c->indexer_head_dim; i++) {
-                        float v = qq[i] * pb[i];
-                        dot += v > 0 ? v : 0;
-                    }
-                    acc += dot;
-                }
-                bscores[b] = acc / sqrtf((float)c->indexer_head_dim);
-                // visibility: block_end <= q_pos
-                if ((int64_t)(b * compress + compress - 1) > offset + t) bscores[b] = -INFINITY;
-            }
-            
-            // topk blocks
-            int *top = xmalloc((size_t)block_topk * sizeof(int));
-            kernel_topk_indices(bscores, (size_t)n_blocks, (size_t)block_topk, top);
-            {
-                const char *dd = getenv("QWEN_DUMP_DIR");
-                if (dd) {
-                    char path[1024];
-                    snprintf(path, sizeof(path), "%s/idx_scores_t%d_n%zu.bin", dd, t, (size_t)n);
-                    FILE *f = fopen(path, "wb");
-                    if (f) {
-                        fwrite(bscores, sizeof(float), (size_t)n_blocks, f);
-                        fclose(f);
-                    }
-                }
-            }
-            // apply mask: keep blocks + own tail
-            for (int hh = 0; hh < h; hh++) {
-                float *srow = scores + ((size_t)t * h + hh) * kv_total;
-                for (int kk = 0; kk < kv_total; kk++) {
-                    int block = kk / compress;
-                    int keep = 0;
-                    if (block < n_blocks) {
-                        for (int b = 0; b < block_topk; b++) {
-                            if (top[b] == block) { keep = 1; break; }
-                        }
-                    }
-                    // own tail: keys in the current block up to q position
-                    int64_t own_start = ((offset + t + 1) / compress) * compress;
-                    if (kk >= own_start && kk <= offset + t) keep = 1;
-                    if (!keep && kk <= offset + t) srow[kk] = -INFINITY;
-                }
-            }
-        }
-        free(qscore);
-        free(bscores);
-        free(top);
-        free(pooled);
-        free(bcos);
-        free(bsin);
-        {
-            const char *dd = getenv("QWEN_DUMP_DIR");
-            if (dd) {
-                char path[1024];
-                snprintf(path, sizeof(path), "%s/attn_mask_n%zu.bin", dd, (size_t)n);
-                FILE *f = fopen(path, "wb");
-                if (f) {
-                    uint8_t *mask = xmalloc((size_t)n * h * kv_total);
-                    for (int t = 0; t < n; t++)
-                        for (int hh = 0; hh < h; hh++)
-                            for (int kk = 0; kk < kv_total; kk++)
-                                mask[((size_t)t * h + hh) * kv_total + kk] =
-                                    isinf(scores[((size_t)t * h + hh) * kv_total + kk]) ? 0 : 1;
-                    fwrite(mask, 1, (size_t)n * h * kv_total, f);
-                    free(mask);
-                }
-            }
-        }
-    }
-    
-    // softmax + weighted sum of v
-    for (int t = 0; t < n; t++) {
-        for (int hh = 0; hh < h; hh++) {
-            float *srow = scores + ((size_t)t * h + hh) * kv_total;
-            kernel_softmax(srow, (size_t)kv_total);
-        }
-    }
-    for (int t = 0; t < n; t++) {
-        for (int hh = 0; hh < h; hh++) {
-            int kh = hh % kvh;
-            const float *srow = scores + ((size_t)t * h + hh) * kv_total;
-            const float *vbase = l->v_cache + (size_t)kh * hd;
-            float *orow = attn_out + ((size_t)t * h + hh) * hd;
-            for (int i = 0; i < hd; i++) {
-                float acc = 0;
-                for (int kk = 0; kk < kv_total; kk++) {
-                    acc += srow[kk] * vbase[(size_t)kk * kvh * hd + i];
-                }
-                orow[i] = acc;
-            }
-        }
-    }
-    // gate the attention output (before o_proj), then project
-    // q_proj rows interleave q and gate per head: [h0 q|gate h1 q|gate ...]
-    for (int t = 0; t < n; t++) {
-        for (int hh = 0; hh < h; hh++) {
-            const float *grow = qbuf + (size_t)t * h * hd * 2 + (size_t)hh * hd * 2 + hd;
-            float *orow = attn_out + ((size_t)t * h + hh) * hd;
-            for (int i = 0; i < hd; i++) {
-                float g = 1.0f / (1.0f + expf(-grow[i]));
-                orow[i] *= g;
-            }
-        }
-    }
-    
+    int blocks = total / c->indexer_compress_ratio;
+    index_blocks(c, l, half, offset / c->indexer_compress_ratio, blocks);
+    l->kv_len = total;
+    dump_floats("idx_keys", n, l->idx_keys, (size_t)total * ihd);
+    dump_floats("attn_q", n, q, (size_t)n * h * hd);
+    dump_floats("attn_k", n, k, (size_t)n * kvh * hd);
+
+    int topk = c->indexer_budget / c->indexer_compress_ratio;
+    int max_spans = blocks <= topk ? 1 : topk + 1;
+    attn_job job = {.c = c, .l = l, .q = q, .idx_q = idx_q, .q_gate = q_gate, .out = attn_out,
+                    .spans = xmalloc((size_t)n * max_spans * sizeof(key_span)),
+                    .span_counts = xmalloc((size_t)n * sizeof(int)),
+                    .offset = offset, .max_spans = max_spans};
+    if (max_spans == 1) for (int t = 0; t < n; t++) attn_select(&job, (size_t)t);
+    else dispatch_apply_f((size_t)n, DISPATCH_APPLY_AUTO, &job, attn_select);
+    dispatch_apply_f((size_t)n * h, DISPATCH_APPLY_AUTO, &job, attn_head);
+    free(job.spans);
+    free(job.span_counts);
     linear_forward(l->o_proj, n, d, h * hd, attn_out, out, 64);
+}
+
+typedef struct {
+    const qcfg *c;
+    const qlayer *l;
+    const float *q, *k, *v, *a, *b;
+    float *out;
+    int n;
+} delta_job;
+
+static void delta_head(void *ctx, size_t h) {
+    const delta_job *job = ctx;
+    const qcfg *c = job->c;
+    size_t hk = c->linear_num_key_heads, hv = c->linear_num_value_heads;
+    size_t dk = c->linear_key_head_dim, dv = c->linear_value_head_dim;
+    size_t kh = h / (hv / hk);
+    float *state = job->l->rec_state + h * dv * dk;
+    float rate = -expf(job->l->a_log[h]);
+    for (size_t t = 0; t < (size_t)job->n; t++) {
+        float decay = expf(rate * log1pf(expf(job->a[t * hv + h] + job->l->dt_bias[h])));
+        float beta = 1.0f / (1.0f + expf(-job->b[t * hv + h]));
+        kernel_delta_step(state, job->q + (t * hk + kh) * dk, job->k + (t * hk + kh) * dk,
+                          job->v + (t * hv + h) * dv, decay, beta, dv, dk,
+                          job->out + (t * hv + h) * dv);
+    }
 }
 
 // gated deltanet. x: [n, d]; out: [n, d]
@@ -1160,7 +1058,6 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
     int key_dim = hk * dk, value_dim = hv * dv;
     int conv_dim = key_dim * 2 + value_dim;
     int kconv = c->linear_conv_kernel_dim;
-    int repeat = hv / hk;
     float *mixed = scratch;                       // [n, conv_dim]
     float *z = mixed + (size_t)n * conv_dim;      // [n, value_dim]
     float *ab = z + (size_t)n * value_dim;        // [n, 2*hv]
@@ -1187,10 +1084,7 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
     memcpy(l->conv_state, conv_in + (size_t)n * conv_dim, (size_t)(kconv - 1) * conv_dim * sizeof(float));
     // conv1d depthwise over conv_in (kconv-1+n rows), take last n rows
     kernel_conv1d_depthwise(conv_in, (size_t)((kconv - 1) + n), (size_t)conv_dim,
-                            l->conv1d->bf16, (size_t)kconv, 1, conv_out);
-    // shift: conv_out[t] corresponds to input t - (kconv-1); we want output for
-    // input positions kconv-1 .. kconv-1+n-1 -> conv_out rows (kconv-1)..(kconv-1+n-1)
-    memmove(conv_out, conv_out + (size_t)(kconv - 1) * conv_dim, (size_t)n * conv_dim * sizeof(float));
+                            l->conv1d->bf16, (size_t)kconv, 1, (size_t)(kconv - 1), conv_out);
     kernel_silu(conv_out, (size_t)n * conv_dim, conv_out);
     {
         const char *dd = getenv("QWEN_DUMP_DIR");
@@ -1226,35 +1120,9 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
     }
     
     
-    // recurrence
-    for (int t = 0; t < n; t++) {
-        const float *qt = q + (size_t)t * key_dim;
-        const float *kt = k + (size_t)t * key_dim;
-        const float *vt = v + (size_t)t * value_dim;
-        for (int h = 0; h < hv; h++) {
-            int kh = h / repeat;
-            float gv = expf(-expf(l->a_log[h]) * log1pf(expf(a[t * hv + h] + l->dt_bias[h])));
-            float beta = 1.0f / (1.0f + expf(-b[t * hv + h]));
-            float *state = l->rec_state + ((size_t)h * dv) * dk;
-            const float *krow = kt + (size_t)kh * dk;
-            const float *qrow = qt + (size_t)kh * dk;
-            const float *vrow = vt + (size_t)h * dv;
-            for (int dd = 0; dd < dv; dd++) {
-                float kv_mem = 0;
-                float *srow = state + (size_t)dd * dk;
-                for (int i = 0; i < dk; i++) {
-                    srow[i] *= gv;
-                    kv_mem += srow[i] * krow[i];
-                }
-                float delta = (vrow[dd] - kv_mem) * beta;
-                for (int i = 0; i < dk; i++) srow[i] += krow[i] * delta;
-                float acc = 0;
-                for (int i = 0; i < dk; i++) acc += srow[i] * qrow[i];
-                out_raw[(size_t)t * hv * dv + (size_t)h * dv + dd] = acc;
-            }
-        }
-    }
-    
+    delta_job job = {.c = c, .l = l, .q = q, .k = k, .v = v, .a = a, .b = b, .out = out_raw, .n = n};
+    dispatch_apply_f((size_t)hv, DISPATCH_APPLY_AUTO, &job, delta_head);
+
     // rmsnorm_gated + out_proj
     {
         const char *dd = getenv("QWEN_DUMP_DIR");
@@ -1273,10 +1141,8 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
             float *orow = out_raw + ((size_t)t * hv + h) * dv;
             float *zrow = z + ((size_t)t * hv + h) * dv;
             kernel_rmsnorm(orow, l->lin_norm, (size_t)dv, 1e-6f, orow);
-            for (int i = 0; i < dv; i++) {
-                float sg = 1.0f / (1.0f + expf(-zrow[i]));
-                orow[i] *= sg;
-            }
+            kernel_sigmoid(zrow, (size_t)dv, zrow);
+            kernel_mul(orow, zrow, (size_t)dv, orow);
         }
     }
     
@@ -1556,9 +1422,7 @@ static int ple_forward(qmodel *m, qlayer *l, float *h, const int64_t *tokens,
         kernel_conv1d_depthwise(conv_in, (size_t)(state_len + n), (size_t)hc_dim,
                                 l->ple_conv1d->bf16,
                                 (size_t)c->ple_conv_kernel_size, (size_t)c->ngram_size,
-                                conv_out);
-        // conv_out[t] = input[t - (k-1)*d]; want outputs for the last n input rows
-        memmove(conv_out, conv_out + (size_t)(state_len) * hc_dim, (size_t)n * hc_dim * sizeof(float));
+                                (size_t)state_len, conv_out);
         kernel_silu(conv_out, (size_t)n * hc_dim, conv_out);
         
         float *ple_delta = xmalloc((size_t)n * hc_dim * sizeof(float));
@@ -1582,12 +1446,13 @@ static int ple_forward(qmodel *m, qlayer *l, float *h, const int64_t *tokens,
 // forward
 
 int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
-                  float *logits, err_t *err) {
+                  size_t keep, float *logits, err_t *err) {
     qcfg *c = &m->cfg;
     if (n < 1) {
         err_set(err, "model_forward: empty input");
         return -1;
     }
+    if (keep > n) keep = n;
     if (decode && n != 1) {
         err_set(err, "model_forward: decode expects one token");
         return -1;
@@ -1602,21 +1467,14 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
     size_t max_fn_scratch = 0; // per-layer function scratch (attention/deltanet/ple/gr)
     {
         // attention
-        size_t need = (size_t)n * (c->indexer_n_heads * c->indexer_head_dim + c->indexer_head_dim) +
-                      (size_t)n * c->num_attn_heads * c->head_dim * 2 +
-                      (size_t)n * c->num_kv_heads * c->head_dim * 2 +
-                      (size_t)n * c->num_attn_heads * QMODEL_KV_CAP +
-                      (size_t)n * c->num_attn_heads * c->head_dim +
-                      (size_t)n * c->num_kv_heads * c->head_dim +
-                      (size_t)n * 2 * c->indexer_head_dim;
+        size_t need = (size_t)n * ((2 * c->indexer_n_heads + 1) * c->indexer_head_dim +
+                                   5 * c->num_attn_heads * c->head_dim);
         if (need > max_fn_scratch) max_fn_scratch = need;
         // deltanet
         int conv_dim = 2 * c->linear_num_key_heads * c->linear_key_head_dim +
                        c->linear_num_value_heads * c->linear_value_head_dim;
         need = (size_t)n * (3 * conv_dim + c->linear_num_value_heads * c->linear_value_head_dim +
-                            2 * c->linear_num_value_heads +
-                            c->linear_num_value_heads * c->linear_value_head_dim * c->linear_key_head_dim +
-                            c->linear_num_value_heads) +
+                            3 * c->linear_num_value_heads) +
                (size_t)(c->linear_conv_kernel_dim - 1) * conv_dim +
                (size_t)n * d;
         if (need > max_fn_scratch) max_fn_scratch = need;
@@ -1682,7 +1540,6 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
     float *fn_scratch = h2 + (size_t)n * hc_dim;
     for (int i = 0; i < c->n_layers; i++) {
         qlayer *l = &m->layers[i];
-        int offset = l->kv_len;
         // ple first
         if (i == c->ple_layer) {
             int64_t prev[2] = {c->eos_token_id, c->eos_token_id};
@@ -1693,13 +1550,8 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
             if (ple_forward(m, l, h, tokens, (int)n, prev, fn_scratch, err) != 0) goto out;
             
             // update prev ctx
-            if (!decode) {
-                l->prev_ctx[0] = tokens[n - 2];
-                l->prev_ctx[1] = tokens[n - 1];
-            } else {
-                l->prev_ctx[0] = l->prev_ctx[1];
-                l->prev_ctx[1] = tokens[0];
-            }
+            l->prev_ctx[0] = n > 1 ? tokens[n - 2] : prev[1];
+            l->prev_ctx[1] = tokens[n - 1];
             l->has_prev = 1;
         }
         // attention / deltanet with hyper connections
@@ -1720,7 +1572,7 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
         }
         
         if (c->layer_types[i] == 1) {
-            attention_forward(m, l, mixed, (int)n, offset, attn_out, fn_scratch);
+            attention_forward(m, l, mixed, (int)n, attn_out, fn_scratch);
         } else {
             
             deltanet_forward(m, l, mixed, (int)n, attn_out, fn_scratch);
@@ -1779,19 +1631,19 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
         }
     }
     // final mixer (no inject)
-    gated_residual(h, m->mix_norm, m->mix_down, m->mix_up, NULL, hc, d,
-                   c->hc_lowrank, (int)n, h2, NULL, fn_scratch);
+    gated_residual(h + (n - keep) * hc_dim, m->mix_norm, m->mix_down, m->mix_up, NULL, hc, d,
+                   c->hc_lowrank, (int)keep, h2, NULL, fn_scratch);
     if (dump_dir) {
         char path[1024];
         snprintf(path, sizeof(path), "%s/layer_final_n%zu.bin", dump_dir, n);
         FILE *f = fopen(path, "wb");
         if (f) {
-            fwrite(h2, sizeof(float), (size_t)n * d, f);
+            fwrite(h2, sizeof(float), keep * d, f);
             fclose(f);
         }
     }
     // lm_head
-    linear_forward(m->lm_head, (int)n, (int)c->vocab_size, d, h2, logits, 64);
+    linear_forward(m->lm_head, (int)keep, (int)c->vocab_size, d, h2, logits, 64);
     if (decode) m->stats.decode_calls++;
     else m->stats.prefill_calls++;
     status = 0;
@@ -1901,9 +1753,6 @@ qmodel *model_load(const char *dir, int io_workers, uint64_t expert_budget,
             l->o_proj = mw_find(&m->mw, qn);
             snprintf(qn, sizeof(qn), "model.layers.%d.self_attn.indexer.index_qk_proj.weight", i);
             l->idx_qk = mw_find(&m->mw, qn);
-            l->k_cache = xcalloc(QMODEL_KV_CAP * c->num_kv_heads * c->head_dim, sizeof(float));
-            l->v_cache = xcalloc(QMODEL_KV_CAP * c->num_kv_heads * c->head_dim, sizeof(float));
-            l->idx_keys = xcalloc(QMODEL_KV_CAP * c->indexer_head_dim, sizeof(float));
         } else {
             snprintf(nm, sizeof(nm), "model.layers.%d.linear_attn.in_proj_qkv.weight", i);
             if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
