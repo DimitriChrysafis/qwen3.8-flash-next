@@ -122,7 +122,7 @@ def main() -> int:
     parser.add_argument("--mlx-memory-gib", type=_positive_float, default=28.0)
     parser.add_argument("--io-workers", type=_positive_int, default=12)
     parser.add_argument("--direct-io", action="store_true")
-    parser.add_argument("--expert-prefetch", type=_nonnegative_int, default=2)
+    parser.add_argument("--expert-prefetch", type=_nonnegative_int, default=6)
     parser.add_argument("--ple-prefetch", type=_nonnegative_int, default=8)
     args = parser.parse_args()
     result = {

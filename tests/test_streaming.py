@@ -11,7 +11,7 @@ from safetensors.numpy import save_file
 
 import colibri_runtime.storage as storage
 from colibri_runtime.storage import SafeTensorIndex
-from colibri_runtime.streaming import ExpertStore, PLEStore
+from colibri_runtime.streaming import ExpertStore, PLEStore, RouteLookahead
 
 
 def qstack(array, group_size=32, bits=4):
@@ -387,3 +387,36 @@ def test_decay_scores_do_not_depend_on_batching(tmp_path):
         store.close()
         store.index.close()
     np.testing.assert_allclose(*heats)
+
+
+def test_lookahead_learns_a_constant_offset():
+    rng = np.random.default_rng(0)
+    offset = rng.normal(size=32) * 4
+    lookahead = RouteLookahead(num_layers=2, num_experts=32)
+    for step in range(20):
+        raw = rng.normal(size=32)
+        lookahead.propose(1, mx.array(raw))
+        lookahead.start()
+        picks = lookahead.take(1, 4)
+        if step:
+            assert picks == np.argsort(-(raw + offset))[:4].tolist()
+        lookahead.observe(1, mx.array(raw + offset + 7))
+    assert lookahead.take(1, 4) == []
+
+
+def test_canceled_ticket_reports_dropped_reads(tmp_path):
+    tiny_file(tmp_path)
+    with SafeTensorIndex(tmp_path, workers=1) as index:
+        name = "model.layers.0.mlp.switch_mlp.gate_proj.weight"
+        buffer = np.zeros((4, index.tensors[name].row_bytes), dtype=np.uint8)
+        pool = index.open_pool([buffer], [[index.segment(name, 0)] * 64])
+        tickets = [pool.load(0, [3, 1], [0, 1], True) for _ in range(50)]
+        canceled = tickets[-1].cancel()
+        if canceled:
+            with pytest.raises(OSError):
+                tickets[-1].result()
+        tickets[0].result()
+        assert not tickets[0].cancel()
+        np.testing.assert_array_equal(
+            buffer[:2].view(np.uint32).reshape(2, 32, -1), index.read_rows_numpy(name, [3, 1])
+        )

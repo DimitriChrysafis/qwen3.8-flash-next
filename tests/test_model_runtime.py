@@ -70,3 +70,24 @@ def test_direct_io_reads_the_same_bytes(tmp_path):
         outputs.append(logits(model, [IDS[:8], IDS[8:9]]))
         model.close()
     np.testing.assert_array_equal(*outputs)
+
+
+@pytest.mark.parametrize("slots", [3, 9, 36])
+def test_lookahead_prefetch_does_not_change_logits(tmp_path, slots):
+    build_checkpoint(tmp_path)
+    outputs = []
+    for prefetch in (0, 6):
+        model, _ = load_model(
+            tmp_path, expert_budget_bytes=EXPERT_BYTES * slots, prefetch_experts=prefetch
+        )
+        outputs.append(logits(model, [IDS[:4], *([token] for token in IDS[4:])]))
+        store = model.expert_store
+        stats = store.snapshot()
+        assert (stats["prefetch_submitted"] > 0) == (prefetch > 0 and slots > 3)
+        held = {entry.value.slot for entry in store.cache._items.values()}
+        for load in [*store._futures.values(), *store._draining]:
+            held.update(load.slots.values())
+        assert held.isdisjoint(store._free)
+        assert len(held) + len(store._free) == slots
+        model.close()
+    np.testing.assert_array_equal(*outputs)

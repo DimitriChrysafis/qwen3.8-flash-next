@@ -21,6 +21,7 @@ ExpertKey = tuple[int, int]
 RowKey = tuple[int, int]
 
 HOT_ROUTES = 4
+LOOKAHEAD_RATE = 0.1
 DECAY_BITS = -math.log2(0.95)
 LOAD_CHUNK = 32
 
@@ -45,6 +46,7 @@ class StreamStats:
     prefetch_submitted: int = 0
     prefetch_hits: int = 0
     prefetch_wasted: int = 0
+    prefetch_canceled: int = 0
     routes: int = 0
     rows_requested: int = 0
     unique_rows: int = 0
@@ -131,6 +133,43 @@ class ExpertLoad:
         self.ticket.result()
 
 
+class RouteLookahead:
+    def __init__(self, num_layers: int, num_experts: int) -> None:
+        self._bias = np.zeros((num_layers, num_experts), dtype=np.float32)
+        self._seen = [0] * num_layers
+        self._raw: dict[int, np.ndarray] = {}
+        self._pending: tuple[int, mx.array] | None = None
+
+    def propose(self, layer: int, logits: mx.array) -> None:
+        self._pending = (layer, logits)
+
+    def start(self) -> None:
+        if self._pending is not None:
+            mx.async_eval(self._pending[1])
+
+    def take(self, layer: int, count: int) -> list[int]:
+        pending, self._pending = self._pending, None
+        if pending is None or pending[0] != layer:
+            return []
+        raw = np.array(pending[1], dtype=np.float32).reshape(-1)
+        raw -= raw.mean()
+        self._raw[layer] = raw
+        scores = raw + self._bias[layer]
+        count = min(count, scores.size)
+        best = np.argpartition(-scores, count - 1)[:count]
+        return best[np.argsort(-scores[best])].tolist()
+
+    def observe(self, layer: int, logits: mx.array) -> None:
+        raw = self._raw.pop(layer, None)
+        if raw is None:
+            return
+        actual = np.array(logits, dtype=np.float32).reshape(-1)
+        actual -= actual.mean()
+        self._seen[layer] += 1
+        rate = max(LOOKAHEAD_RATE, 1 / self._seen[layer])
+        self._bias[layer] += rate * (actual - raw - self._bias[layer])
+
+
 def expert_tensor(layer: int, projection: str, suffix: str) -> str:
     return f"model.layers.{layer}.mlp.switch_mlp.{projection}_proj.{suffix}"
 
@@ -145,7 +184,7 @@ class ExpertStore:
         group_size: int = 64,
         bits: int = 4,
         policy: str = "decay",
-        prefetch: int = 2,
+        prefetch: int = 6,
         pinned: Iterable[tuple[int, int]] = (),
     ) -> None:
         if budget_bytes < 1:
@@ -160,7 +199,9 @@ class ExpertStore:
         self.num_experts = num_experts
         self.prefetch_count = max(0, prefetch)
         self.stats = StreamStats()
+        self.lookahead = RouteLookahead(num_layers, num_experts)
         self._futures: dict[ExpertKey, ExpertLoad] = {}
+        self._draining: list[ExpertLoad] = []
         self._future_prefetch: set[ExpertKey] = set()
         self._prefetched_ready: set[ExpertKey] = set()
         self._routes = np.zeros((num_layers, num_experts), dtype=np.int64)
@@ -239,6 +280,8 @@ class ExpertStore:
             raise RuntimeError("expert store is closed")
 
     def _take_slot(self, prefetch: bool) -> int | None:
+        if not self._free and self._draining:
+            self._drain()
         if self._free:
             return self._free.pop()
         victim = self.cache.evict(self._needed | self._busy)
@@ -252,6 +295,30 @@ class ExpertStore:
             self._prefetched_ready.discard(key)
             self.stats.prefetch_wasted += 1
         return value.slot
+
+    def _drain(self) -> None:
+        busy = []
+        for load in self._draining:
+            if load.done():
+                self._free.extend(load.slots.values())
+            else:
+                busy.append(load)
+        self._draining = busy
+
+    def _cancel_stale(self, layer: int) -> None:
+        stale = [
+            key for key in self._future_prefetch if key[0] == layer and key not in self._needed
+        ]
+        for key in stale:
+            load = self._futures.get(key)
+            if load is None or any(other in self._needed for other in load.slots):
+                continue
+            if load.ticket.cancel():
+                for other in load.slots:
+                    self._futures.pop(other, None)
+                    self._future_prefetch.discard(other)
+                self._draining.append(load)
+                self.stats.prefetch_canceled += len(load.slots)
 
     def fence(self) -> None:
         if self._pending:
@@ -300,6 +367,7 @@ class ExpertStore:
         self._ensure_open()
         experts = list(dict.fromkeys(experts))
         self._needed = {self._validate_key(layer, expert) for expert in experts}
+        self._cancel_stale(layer)
         self._harvest_prefetches()
         missing = sorted(e for e in experts if self.cache.peek((layer, e)) is None)
         for start in range(0, len(missing), LOAD_CHUNK):
@@ -411,10 +479,8 @@ class ExpertStore:
         self._ensure_open()
         layer = self._validate_key(layer, 0)[0]
         if self.prefetch_count and layer + 1 < self.num_layers:
-            counts = self._routes[layer + 1]
-            for expert in np.argsort(-counts, kind="stable")[: self.prefetch_count].tolist():
-                if counts[expert]:
-                    self.request(layer + 1, expert, prefetch=True)
+            for expert in self.lookahead.take(layer + 1, self.prefetch_count):
+                self.request(layer + 1, expert, prefetch=True)
 
     def snapshot(self) -> dict[str, Any]:
         out = asdict(self.stats)
@@ -442,6 +508,7 @@ class ExpertStore:
         self.slab.pool.close()
         self.stats.prefetch_wasted += len(self._future_prefetch) + len(self._prefetched_ready)
         self._futures.clear()
+        self._draining.clear()
         self._future_prefetch.clear()
         self._prefetched_ready.clear()
 

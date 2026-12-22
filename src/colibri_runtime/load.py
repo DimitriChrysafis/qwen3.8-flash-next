@@ -22,7 +22,7 @@ def load_model(
     ple_budget_bytes: int = 1 << 30,
     cache_policy: str = "decay",
     io_workers: int = 12,
-    prefetch_experts: int = 2,
+    prefetch_experts: int = 6,
     prefetch_ple: int = 8,
     evaluate: bool = False,
     direct_io: bool = False,

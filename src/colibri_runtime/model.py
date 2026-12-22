@@ -429,8 +429,10 @@ class StreamedSparseMoeBlock(nn.Module):
         idx = mx.argpartition(-logits, self.top_k - 1, -1)[..., : self.top_k]
         weights = mx.softmax(mx.take_along_axis(logits, idx, -1), -1, precise=True)
         shared = mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
+        mx.async_eval(idx, weights, logits)
+        self.store.lookahead.start()
         mx.async_eval(shared)
-        mx.eval(idx, weights)
+        mx.eval(idx, weights, logits)
         self.store.fence()
         idx_np = np.asarray(idx).reshape(-1, self.top_k)
         flat_x = x.reshape(-1, x.shape[-1])
@@ -446,6 +448,9 @@ class StreamedSparseMoeBlock(nn.Module):
         single = flat_x.shape[0] == 1
         self.store.prepare(self.layer_idx, unique_ids)
         self.store.on_block_enter(self.layer_idx, x)
+        self.store.record_route(self.layer_idx, idx_np)
+        self.store.lookahead.observe(self.layer_idx, logits)
+        self.store.prefetch_predictions(self.layer_idx, unique_ids)
         positions = []
         results = []
         for experts, slots in self.store.iter_ready(self.layer_idx, unique_ids, merge=single):
@@ -466,8 +471,6 @@ class StreamedSparseMoeBlock(nn.Module):
         routed = mx.concatenate(results)[mx.array(inverse)].reshape(-1, self.top_k, x.shape[-1])
         routed = (routed * weights.reshape(-1, self.top_k)[..., None]).sum(1)
         routed = routed.astype(x.dtype).reshape(x.shape)
-        self.store.record_route(self.layer_idx, idx_np)
-        self.store.prefetch_predictions(self.layer_idx, unique_ids)
         return routed + shared
 
 
@@ -649,7 +652,12 @@ class DecoderLayer(nn.Module):
         self.attn_hyper_connection = GatedResidual(args)
         self.mlp_hyper_connection = GatedResidual(args)
 
-    def __call__(self, h, rope, mask, cache, idx_cache, ids, prev_ctx, ple_gid=None):
+    def route_logits(self, h):
+        return self.mlp.gate(self.mlp_hyper_connection(h)[0].astype(mx.float32))
+
+    def __call__(
+        self, h, rope, mask, cache, idx_cache, ids, prev_ctx, ple_gid=None, following=None
+    ):
         if self.ple is not None:
             h = h + self.ple(h, ids, prev_ctx, cache, ple_gid)
         x, hyper, inject = self.attn_hyper_connection(h)
@@ -660,6 +668,9 @@ class DecoderLayer(nn.Module):
         )
         h = hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
         x, hyper, inject = self.mlp_hyper_connection(h)
+        store = self.mlp.store
+        if following is not None and store.prefetch_count and h.shape[:2] == (1, 1):
+            store.lookahead.propose(following.mlp.layer_idx, following.route_logits(h))
         x = self.mlp(x)
         return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
 
@@ -702,9 +713,11 @@ class Qwen4ExpModel(nn.Module):
         ple_gid = ple_embedding.indices(ids, prev_ctx)
         ple_embedding.prefetch(ple_gid)
         h = mx.tile(h, (1, 1, self.hc))
-        for layer, state in zip(self.layers, cache, strict=True):
+        for layer, state, following in zip(
+            self.layers, cache, [*self.layers[1:], None], strict=True
+        ):
             idx_cache = state.indexer if state is not None and hasattr(state, "indexer") else None
-            h = layer(h, self.rope, mask, state, idx_cache, ids, prev_ctx, ple_gid)
+            h = layer(h, self.rope, mask, state, idx_cache, ids, prev_ctx, ple_gid, following)
         return self.hyper_connection_mixer(h)
 
 

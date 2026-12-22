@@ -805,7 +805,32 @@ static PyObject *ticket_result(ticket_object *ticket, PyObject *Py_UNUSED(ignore
     Py_RETURN_NONE;
 }
 
+static PyObject *ticket_cancel(ticket_object *ticket, PyObject *Py_UNUSED(ignored)) {
+    pool_object *pool = ticket->pool;
+    int dropped = 0;
+    pthread_mutex_lock(&pool->lock);
+    job_queue *queues[] = {&pool->demand, &pool->speculative};
+    for (int i = 0; ticket->state->remaining > 0 && i < 2; ++i) {
+        job_queue kept = {NULL, NULL};
+        job_queue canceled = {NULL, NULL};
+        job *item;
+        while ((item = queue_pop(queues[i])) != NULL) {
+            queue_push(item->ticket == ticket->state ? &canceled : &kept, item);
+        }
+        *queues[i] = kept;
+        dropped |= canceled.head != NULL;
+        drop_queue(&canceled);
+    }
+    if (dropped) {
+        pthread_cond_broadcast(&pool->finished);
+    }
+    pthread_mutex_unlock(&pool->lock);
+    return PyBool_FromLong(dropped);
+}
+
 static PyMethodDef ticket_methods[] = {
+    {"cancel", (PyCFunction)ticket_cancel, METH_NOARGS,
+     "Drop queued reads and return whether any were dropped."},
     {"done", (PyCFunction)ticket_done, METH_NOARGS, "Return whether every read finished."},
     {"result", (PyCFunction)ticket_result, METH_NOARGS,
      "Block until every read finished and raise on failure."},

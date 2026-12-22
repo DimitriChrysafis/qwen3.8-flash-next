@@ -90,7 +90,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--io-workers", type=_positive_int, default=12)
     parser.add_argument("--direct-io", action="store_true")
-    parser.add_argument("--expert-prefetch", type=_nonnegative_int, default=2)
+    parser.add_argument("--expert-prefetch", type=_nonnegative_int, default=6)
     parser.add_argument("--ple-prefetch", type=_nonnegative_int, default=8)
     sub = parser.add_subparsers(dest="command", required=True)
     gen = sub.add_parser("generate")
