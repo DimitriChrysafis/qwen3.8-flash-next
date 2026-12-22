@@ -26,20 +26,20 @@ except ModuleNotFoundError as error:
     _rowio = None
 
 
-_DTYPES = {
-    "BOOL": (np.bool_, 1),
-    "U8": (np.uint8, 1),
-    "I8": (np.int8, 1),
-    "U16": (np.uint16, 2),
-    "I16": (np.int16, 2),
-    "U32": (np.uint32, 4),
-    "I32": (np.int32, 4),
-    "U64": (np.uint64, 8),
-    "I64": (np.int64, 8),
-    "F16": (np.float16, 2),
-    "BF16": (np.uint16, 2),
-    "F32": (np.float32, 4),
-    "F64": (np.float64, 8),
+NUMPY_DTYPES = {
+    "BOOL": np.bool_,
+    "U8": np.uint8,
+    "I8": np.int8,
+    "U16": np.uint16,
+    "I16": np.int16,
+    "U32": np.uint32,
+    "I32": np.int32,
+    "U64": np.uint64,
+    "I64": np.int64,
+    "F16": np.float16,
+    "BF16": np.uint16,
+    "F32": np.float32,
+    "F64": np.float64,
 }
 
 
@@ -196,7 +196,7 @@ class SafeTensorIndex:
                     raise ValueError(f"invalid safetensors entry in {path}")
                 name = stored_name.removeprefix("language_model.")
                 dtype = meta.get("dtype")
-                if dtype not in _DTYPES:
+                if dtype not in NUMPY_DTYPES:
                     raise ValueError(f"unsupported safetensors dtype {dtype} for {name}")
                 offsets = meta.get("data_offsets")
                 shape_values = meta.get("shape")
@@ -215,7 +215,7 @@ class SafeTensorIndex:
                     raise ValueError(f"invalid tensor shape for {name}")
                 lo, hi = offsets
                 shape = tuple(shape_values)
-                expected = math.prod(shape) * _DTYPES[dtype][1]
+                expected = math.prod(shape) * np.dtype(NUMPY_DTYPES[dtype]).itemsize
                 if lo < 0 or hi < lo or hi - lo != expected or hi > file_size - base:
                     raise ValueError(f"invalid safetensors range for {name}")
                 if name in self.tensors:
@@ -258,7 +258,7 @@ class SafeTensorIndex:
 
     @staticmethod
     def _numpy(data: bytes, dtype: str, shape: tuple[int, ...]) -> np.ndarray:
-        return np.frombuffer(data, dtype=_DTYPES[dtype][0]).reshape(shape)
+        return np.frombuffer(data, dtype=NUMPY_DTYPES[dtype]).reshape(shape)
 
     @classmethod
     def _array(cls, data: bytes, dtype: str, shape: tuple[int, ...]) -> mx.array:
@@ -286,7 +286,7 @@ class SafeTensorIndex:
             raise ValueError(f"scalar tensor {name} has no rows")
         requested = [self._row_index(row) for row in rows]
         if not requested:
-            return np.empty((0, *info.shape[1:]), dtype=_DTYPES[info.dtype][0])
+            return np.empty((0, *info.shape[1:]), dtype=NUMPY_DTYPES[info.dtype])
         if min(requested) < 0 or max(requested) >= info.shape[0]:
             raise IndexError(f"row outside {name} shape {info.shape}")
         if _rowio is not None:

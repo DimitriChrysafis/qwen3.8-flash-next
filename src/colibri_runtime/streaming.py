@@ -1,11 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import math
-import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Iterator, Sequence
-from concurrent.futures import Future
 from dataclasses import asdict, dataclass
 from operator import index as to_index
 from typing import Any
@@ -15,26 +14,14 @@ import mlx.nn as nn
 import numpy as np
 
 from .expert_cache import ExpertCache
-from .storage import MLX_DTYPES, SafeTensorIndex, Segment
+from .storage import MLX_DTYPES, NUMPY_DTYPES, SafeTensorIndex, Segment
 
 ExpertKey = tuple[int, int]
-RowKey = tuple[int, int]
 
 HOT_ROUTES = 4
 LOOKAHEAD_RATE = 0.1
 DECAY_BITS = -math.log2(0.95)
 LOAD_CHUNK = 32
-
-
-def _to_mlx(value: Any, dtype_name: str, stream: Any = None) -> Any:
-    if value is None or isinstance(value, mx.array):
-        return value
-    if stream is not None:
-        with mx.stream(stream):
-            out = mx.array(value)
-            return out.view(mx.bfloat16) if dtype_name == "BF16" else out
-    out = mx.array(value)
-    return out.view(mx.bfloat16) if dtype_name == "BF16" else out
 
 
 @dataclass(slots=True)
@@ -532,14 +519,6 @@ class ExpertStore:
         self.close()
 
 
-@dataclass(slots=True)
-class PLERow:
-    weight: mx.array
-    scales: mx.array | None
-    biases: mx.array | None
-    nbytes: int
-
-
 class PLEStore:
     def __init__(
         self,
@@ -550,7 +529,6 @@ class PLEStore:
         rows_per_shard: int,
         group_size: int = 32,
         bits: int = 4,
-        policy: str = "adaptive",
         prefetch: int = 8,
     ) -> None:
         if budget_bytes < 1:
@@ -562,7 +540,7 @@ class PLEStore:
         if group_size < 1 or bits < 1:
             raise ValueError("group_size and bits must be positive")
         self.index = index
-        self.cache = ExpertCache(max_bytes=budget_bytes, policy=policy)
+        self.budget_bytes = budget_bytes
         self.layer = layer
         self.n_shards = n_shards
         self.rows_per_shard = rows_per_shard
@@ -570,44 +548,49 @@ class PLEStore:
         self.bits = bits
         self.prefetch_count = max(0, prefetch)
         self.stats = StreamStats()
-        self._futures: dict[RowKey, Future] = {}
-        self._lock = threading.RLock()
         self._closed = False
-        self._mlx_stream = mx.default_stream(mx.default_device())
         if self._name(0, "weight") not in index.tensors:
             raise KeyError(f"streamed PLE tensor missing: {self._name(0, 'weight')}")
-        for shard in range(n_shards):
-            weight = index.tensors.get(self._name(shard, "weight"))
-            if weight is None:
-                raise KeyError(f"streamed PLE tensor missing: {self._name(shard, 'weight')}")
-            if not weight.shape or weight.shape[0] != rows_per_shard:
-                raise ValueError(f"PLE shard row count mismatch: {self._name(shard, 'weight')}")
-            for suffix in ("scales", "biases"):
-                tensor = index.tensors.get(self._name(shard, suffix))
-                if tensor is not None and (not tensor.shape or tensor.shape[0] != rows_per_shard):
-                    raise ValueError(f"PLE shard row count mismatch: {self._name(shard, suffix)}")
-            scales = index.tensors.get(self._name(shard, "scales"))
-            biases = index.tensors.get(self._name(shard, "biases"))
-            if biases is not None and scales is None:
-                raise ValueError(f"PLE biases require scales for shard {shard}")
-        self._row_bytes = sum(
-            index.tensors[self._name(0, suffix)].row_bytes
+        suffixes = [
+            suffix
             for suffix in ("weight", "scales", "biases")
             if self._name(0, suffix) in index.tensors
-        )
+        ]
+        if suffixes == ["weight", "biases"]:
+            raise ValueError("PLE biases require scales for shard 0")
+        first = [index.tensors[self._name(0, suffix)] for suffix in suffixes]
+        for shard in range(n_shards):
+            for suffix, expected in zip(suffixes, first, strict=True):
+                info = index.tensors.get(self._name(shard, suffix))
+                if info is None:
+                    raise KeyError(f"streamed PLE tensor missing: {self._name(shard, suffix)}")
+                if not info.shape or info.shape[0] != rows_per_shard:
+                    raise ValueError(f"PLE shard row count mismatch: {info.name}")
+                if info.row_bytes != expected.row_bytes or info.dtype != expected.dtype:
+                    raise ValueError("PLE shards must have equal row sizes")
+        self._row_bytes = sum(info.row_bytes for info in first)
         if self._row_bytes < 1:
             raise ValueError("PLE tensors must contain at least one byte per row")
         if budget_bytes < self._row_bytes:
             raise ValueError("budget_bytes must hold at least one PLE row")
-        for shard in range(1, n_shards):
-            shard_bytes = sum(
-                index.tensors[self._name(shard, suffix)].row_bytes
-                for suffix in ("weight", "scales", "biases")
-                if self._name(shard, suffix) in index.tensors
-            )
-            if shard_bytes != self._row_bytes:
-                raise ValueError("PLE shards must have equal row sizes")
-        self._max_speculative = max(1, budget_bytes // max(1, self._row_bytes))
+        self.capacity = min(budget_bytes // self._row_bytes, n_shards * rows_per_shard)
+        self._dtypes = [info.dtype for info in first]
+        self._buffers = [
+            np.empty((self.capacity, *info.shape[1:]), dtype=NUMPY_DTYPES[info.dtype])
+            for info in first
+        ]
+        self._pool = index.open_pool(
+            self._buffers,
+            [
+                [index.segment(self._name(shard, suffix), i) for i, suffix in enumerate(suffixes)]
+                for shard in range(n_shards)
+            ],
+        )
+        self._slots: OrderedDict[int, int] = OrderedDict()
+        self._free: list[int] = []
+        self._used = 0
+        self._loading: dict[int, tuple[Any, bool]] = {}
+        self._hits = self._misses = self._evictions = 0
 
     def _name(self, shard: int, suffix: str) -> str:
         return f"model.layers.{self.layer}.ple.ple_embedding.ngram_embedding.shard_{shard}.{suffix}"
@@ -616,223 +599,129 @@ class PLEStore:
         if self._closed:
             raise RuntimeError("PLE store is closed")
 
-    @staticmethod
-    def _as_ids(gids: mx.array | np.ndarray) -> np.ndarray:
-        if isinstance(gids, mx.array):
-            mx.eval(gids)
+    def _as_ids(self, gids: mx.array | np.ndarray) -> np.ndarray:
         ids = np.asarray(gids)
         if not np.issubdtype(ids.dtype, np.integer):
             raise TypeError("PLE row ids must be integers")
+        if ids.size and (ids.min() < 0 or ids.max() >= self.n_shards * self.rows_per_shard):
+            raise IndexError("PLE global row outside sharded table")
         return ids.astype(np.int64, copy=False)
 
-    def _keys(self, ids: np.ndarray) -> list[RowKey]:
-        flat = ids.reshape(-1)
-        if flat.size:
-            minimum = int(flat.min())
-            maximum = int(flat.max())
-            total_rows = self.n_shards * self.rows_per_shard
-            if minimum < 0 or maximum >= total_rows:
-                raise IndexError("PLE global row outside sharded table")
-        return [divmod(int(gid), self.rows_per_shard) for gid in flat]
+    def _take_slot(self) -> int:
+        if self._free:
+            return self._free.pop()
+        if self._used < self.capacity:
+            self._used += 1
+            return self._used - 1
+        victim = next((row for row in self._slots if row not in self._loading), None)
+        if victim is None:
+            victim = next(iter(self._slots))
+            with contextlib.suppress(OSError):
+                self._loading.pop(victim)[0].result()
+            self.stats.prefetch_wasted += 1
+        self._evictions += 1
+        return self._slots.pop(victim)
 
-    def _materialize(self, shard: int, value: PLERow) -> PLERow:
-        value.weight = _to_mlx(value.weight, self.index.tensors[self._name(shard, "weight")].dtype)
-        if value.scales is not None:
-            value.scales = _to_mlx(
-                value.scales, self.index.tensors[self._name(shard, "scales")].dtype
-            )
-        if value.biases is not None:
-            value.biases = _to_mlx(
-                value.biases, self.index.tensors[self._name(shard, "biases")].dtype
-            )
-        return value
+    def _load(self, rows: list[int], prefetch: bool) -> None:
+        shards: defaultdict[int, list[int]] = defaultdict(list)
+        for row in rows:
+            shards[row // self.rows_per_shard].append(row)
+        for shard, members in shards.items():
+            slots = [self._take_slot() for _ in members]
+            base = shard * self.rows_per_shard
+            ticket = self._pool.load(shard, [row - base for row in members], slots)
+            for row, slot in zip(members, slots, strict=True):
+                self._slots[row] = slot
+                self._loading[row] = ticket, prefetch
+        self.stats.loads += len(rows)
+        self.stats.loaded_bytes += len(rows) * self._row_bytes
 
-    def _load_rows(self, shard: int, rows: tuple[int, ...]) -> dict[RowKey, PLERow]:
-        t0 = time.perf_counter()
-        wn = self._name(shard, "weight")
-        sn = self._name(shard, "scales")
-        bn = self._name(shard, "biases")
-        wd = self.index.tensors[wn].dtype
-        weights = self.index.read_rows_numpy(wn, rows)
-        has_scales = sn in self.index.tensors
-        has_biases = bn in self.index.tensors
-        scales = self.index.read_rows_numpy(sn, rows) if has_scales else None
-        biases = self.index.read_rows_numpy(bn, rows) if has_biases else None
-        sd = self.index.tensors[sn].dtype if has_scales else ""
-        bd = self.index.tensors[bn].dtype if has_biases else ""
-        row_bytes = self.index.tensors[wn].row_bytes
-        if scales is not None:
-            row_bytes += self.index.tensors[sn].row_bytes
-        if biases is not None:
-            row_bytes += self.index.tensors[bn].row_bytes
-        out = {}
-        for i, row in enumerate(rows):
-            out[(shard, row)] = PLERow(
-                _to_mlx(weights[i], wd, self._mlx_stream),
-                None if scales is None else _to_mlx(scales[i], sd, self._mlx_stream),
-                None if biases is None else _to_mlx(biases[i], bd, self._mlx_stream),
-                row_bytes,
-            )
-        with self._lock:
-            self.stats.loads += len(rows)
-            self.stats.loaded_bytes += len(rows) * row_bytes
-            self.stats.load_seconds += time.perf_counter() - t0
-        return out
-
-    def _submit_group(self, shard: int, rows: Iterable[int], prefetch: bool) -> None:
-        missing = tuple(
-            sorted(
-                set(
-                    int(r)
-                    for r in rows
-                    if self.cache.peek((shard, int(r))) is None
-                    and (shard, int(r)) not in self._futures
-                )
-            )
-        )
-        if prefetch:
-            slots = self._max_speculative - len(self._futures)
-            missing = missing[: max(0, slots)]
-        if not missing:
-            return
-        group_future = self.index.executor.submit(self._load_rows, shard, missing)
-        for row in missing:
-            child: Future = Future()
-            self._futures[(shard, row)] = child
-        if prefetch:
-            self.stats.prefetch_submitted += len(missing)
-
-        def finish(future):
+    def _finish(self, rows: list[int]) -> list[int]:
+        started = time.perf_counter()
+        error = None
+        for row in rows:
+            ticket, prefetched = self._loading.pop(row, (None, False))
+            if ticket is None:
+                continue
             try:
-                values = future.result()
-                for key, value in values.items():
-                    with self._lock:
-                        child = self._futures.get(key)
-                        if child is not None and not child.done():
-                            child.set_result((value, prefetch))
-            except Exception as error:
-                with self._lock:
-                    for row in missing:
-                        child = self._futures.get((shard, row))
-                        if child is not None and not child.done():
-                            child.set_exception(error)
-
-        group_future.add_done_callback(finish)
+                ticket.result()
+            except Exception as failure:
+                error = failure
+                self._free.append(self._slots.pop(row))
+            self.stats.prefetch_hits += prefetched
+        self.stats.wait_seconds += time.perf_counter() - started
+        if error is not None:
+            raise error
+        return [self._slots[row] for row in rows]
 
     def prefetch_rows(self, gids: mx.array | np.ndarray) -> None:
         self._ensure_open()
         if not self.prefetch_count:
             return
-        ids = self._as_ids(gids)
-        groups: defaultdict[int, list[int]] = defaultdict(list)
-        for shard, row in dict.fromkeys(self._keys(ids)):
-            groups[shard].append(row)
-        with self._lock:
-            for shard, rows in groups.items():
-                self._submit_group(shard, rows, True)
+        rows = np.unique(self._as_ids(gids)).tolist()
+        for row in rows:
+            if row in self._slots:
+                self._slots.move_to_end(row)
+        missing = [row for row in rows if row not in self._slots]
+        missing = missing[: self.capacity - len(self._loading)]
+        self._load(missing, True)
+        self._misses += len(missing)
+        self.stats.prefetch_submitted += len(missing)
 
     def get_rows(self, gids: mx.array | np.ndarray) -> mx.array:
         self._ensure_open()
         ids = self._as_ids(gids)
-        keys = self._keys(ids)
-        unique_keys = tuple(dict.fromkeys(keys))
-        with self._lock:
-            self.stats.rows_requested += len(keys)
-            self.stats.unique_rows += len(unique_keys)
-        values: dict[RowKey, PLERow] = {}
-        groups: defaultdict[int, list[int]] = defaultdict(list)
-        for shard, row in unique_keys:
-            cached = self.cache.get((shard, row))
-            if cached is None:
-                groups[shard].append(row)
-            else:
-                values[(shard, row)] = cached
-        with self._lock:
-            for shard, rows in groups.items():
-                self._submit_group(shard, rows, False)
-        for key in unique_keys:
-            if key in values:
-                continue
-            value = self.cache.get(key, count_miss=False)
-            if value is None:
-                with self._lock:
-                    future = self._futures.get(key)
-                if future is None:
-                    shard, row = key
-                    value = self._materialize(shard, self._load_rows(shard, (row,))[key])
-                    self.cache.put(key, value, value.nbytes)
-                    values[key] = value
-                    continue
-                wait_started = time.perf_counter()
-                try:
-                    value, prefetched = future.result()
-                except Exception:
-                    with self._lock:
-                        if self._futures.get(key) is future:
-                            self._futures.pop(key, None)
-                    raise
-                waited = time.perf_counter() - wait_started
-                with self._lock:
-                    self.stats.wait_seconds += waited
-                shard, _ = key
-                try:
-                    value = self._materialize(shard, value)
-                except Exception:
-                    with self._lock:
-                        if self._futures.get(key) is future:
-                            self._futures.pop(key, None)
-                    raise
-                with self._lock:
-                    if self._futures.get(key) is not future:
-                        cached = self.cache.get(key)
-                        values[key] = value if cached is None else cached
-                        continue
-                    self._futures.pop(key, None)
-                    if prefetched:
-                        self.stats.prefetch_hits += 1
-                self.cache.put(key, value, value.nbytes)
-            values[key] = value
-        if not keys:
-            width = self._embedding_width()
-            return mx.zeros((*ids.shape, width), dtype=mx.float32)
-        unique = list(values)
-        rows = [values[key] for key in unique]
-        weights = mx.stack([row.weight for row in rows])
-        if rows[0].scales is not None:
-            scales = mx.stack([row.scales for row in rows])
-            biases = None if rows[0].biases is None else mx.stack([row.biases for row in rows])
-            weights = mx.dequantize(
-                weights, scales, biases, group_size=self.group_size, bits=self.bits
-            )
-        lookup = {key: i for i, key in enumerate(unique)}
-        positions = mx.array([lookup[key] for key in keys])
-        return mx.take(weights, positions, axis=0).reshape(*ids.shape, -1)
-
-    def _embedding_width(self) -> int:
-        scales_name = self._name(0, "scales")
-        return (
-            self.index.tensors[scales_name].shape[-1] * self.group_size
-            if scales_name in self.index.tensors
-            else self.index.tensors[self._name(0, "weight")].shape[-1]
+        unique, inverse = np.unique(ids, return_inverse=True)
+        rows = unique.tolist()
+        self.stats.rows_requested += ids.size
+        self.stats.unique_rows += len(rows)
+        parts = [np.empty((len(rows), *b.shape[1:]), dtype=b.dtype) for b in self._buffers]
+        present = [i for i, row in enumerate(rows) if row in self._slots]
+        absent = [i for i, row in enumerate(rows) if row not in self._slots]
+        self._hits += sum(rows[i] not in self._loading for i in present)
+        self._misses += len(absent)
+        self._copy(rows, present, parts)
+        for start in range(0, len(absent), self.capacity):
+            batch = absent[start : start + self.capacity]
+            self._load([rows[i] for i in batch], False)
+            self._copy(rows, batch, parts)
+        weights, *quantized = (
+            mx.array(part[inverse.reshape(-1)]).view(MLX_DTYPES[dtype])
+            for part, dtype in zip(parts, self._dtypes, strict=True)
         )
+        if quantized:
+            weights = mx.dequantize(weights, *quantized, group_size=self.group_size, bits=self.bits)
+        return weights.reshape(*ids.shape, weights.shape[-1])
+
+    def _copy(self, rows: list[int], positions: list[int], parts: list[np.ndarray]) -> None:
+        if not positions:
+            return
+        members = [rows[i] for i in positions]
+        slots = self._finish(members)
+        for row in members:
+            self._slots.move_to_end(row)
+        for part, buffer in zip(parts, self._buffers, strict=True):
+            part[positions] = buffer[slots]
 
     def snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            out = asdict(self.stats)
-            out["inflight"] = len(self._futures)
-        out["cache"] = self.cache.snapshot()
+        out = asdict(self.stats)
+        out["inflight"] = len(self._loading)
+        out["cache"] = {
+            "size": len(self._slots),
+            "bytes": len(self._slots) * self._row_bytes,
+            "max_bytes": self.budget_bytes,
+            "hits": self._hits,
+            "misses": self._misses,
+            "evictions": self._evictions,
+        }
         return out
 
     def close(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self.stats.prefetch_wasted += len(self._futures)
-            futures = list(self._futures.values())
-            self._futures.clear()
-        for future in futures:
-            future.cancel()
+        if self._closed:
+            return
+        self._closed = True
+        self.stats.prefetch_wasted += len(self._loading)
+        self._loading.clear()
 
     def __enter__(self) -> PLEStore:
         self._ensure_open()

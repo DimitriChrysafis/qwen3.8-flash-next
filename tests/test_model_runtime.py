@@ -91,3 +91,43 @@ def test_lookahead_prefetch_does_not_change_logits(tmp_path, slots):
         assert len(held) + len(store._free) == slots
         model.close()
     np.testing.assert_array_equal(*outputs)
+
+
+def test_ngram_rows_match_a_scalar_hash(tmp_path):
+    build_checkpoint(tmp_path)
+    model, _ = load_model(tmp_path, expert_budget_bytes=1 << 20, ple_budget_bytes=1 << 16)
+    embedding = model.model.layers[model.model.ple_layer].ple.ple_embedding
+    eos = embedding.eos_token_id
+    multipliers = embedding.layer_multipliers.tolist()
+    sizes = embedding.ngram_heads_vocab_sizes.tolist()
+    offsets = embedding.ngram_heads_offsets.tolist()
+    history = [eos, 5, 9, eos, 3, 7, 7, 2]
+    rows = embedding.indices(np.array([history]), 6)[0].tolist()
+    for position, got in enumerate(rows, start=2):
+        window = []
+        for token in reversed(history[: position + 1]):
+            if eos in window[1:]:
+                token = eos
+            window.append(token)
+        mixed = window[0] * multipliers[0]
+        expected = []
+        for shift in range(1, embedding.ngram_size):
+            mixed ^= (window[shift] if shift < len(window) else eos) * multipliers[shift]
+            for head in range(embedding.heads_per_ngram):
+                k = (shift - 1) * embedding.heads_per_ngram + head
+                expected.append(mixed % sizes[k] + offsets[k])
+        assert got == expected
+    model.close()
+
+
+def test_ple_rows_survive_a_tiny_budget(tmp_path):
+    build_checkpoint(tmp_path)
+    ids = mx.array([[3, 9, 4, 1, 7, 7, 2, 5]])
+    full, _ = load_model(tmp_path, expert_budget_bytes=1 << 20, ple_budget_bytes=1 << 16)
+    tight, _ = load_model(tmp_path, expert_budget_bytes=1 << 20, ple_budget_bytes=200)
+    assert tight.ple_store.capacity < full.ple_store.capacity
+    np.testing.assert_array_equal(
+        np.array(full(ids).astype(mx.float32)), np.array(tight(ids).astype(mx.float32))
+    )
+    full.close()
+    tight.close()

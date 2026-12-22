@@ -576,38 +576,26 @@ class StreamedNGramEmbedding(nn.Module):
         self.ngram_heads_offsets = mx.array(offsets, dtype=mx.int64)
 
     def _shift_right(self, ids, shift):
-        if shift == 0:
-            return ids
-        bsz, seq = ids.shape
-        pos = mx.arange(seq)
-        prev_incl = mx.cummax(mx.where(ids == self.eos_token_id, pos, -1), axis=1)
-        prev = mx.concatenate([mx.full((bsz, 1), -1, dtype=prev_incl.dtype), prev_incl[:, :-1]], 1)
-        src = pos - shift
-        gathered = mx.take_along_axis(ids, mx.broadcast_to(mx.maximum(src, 0)[None], (bsz, seq)), 1)
-        return mx.where(
-            (pos[None] - (prev + 1) >= shift) & (src[None] >= 0), gathered, self.eos_token_id
-        )
+        pos = np.arange(ids.shape[1])
+        last_eos = np.maximum.accumulate(np.where(ids == self.eos_token_id, pos, -1), axis=1)
+        start = np.pad(last_eos[:, :-1], ((0, 0), (1, 0)), constant_values=-1) + 1
+        shifted = ids[:, np.maximum(pos - shift, 0)]
+        return np.where(pos - start >= shift, shifted, self.eos_token_id)
 
-    def indices(self, ids, prev_context):
-        n_new = ids.shape[1]
-        history = mx.concatenate([prev_context, ids], 1).astype(mx.int64)
-        shifted = [self._shift_right(history, s) for s in range(self.ngram_size)]
+    def indices(self, history, count):
+        history = history.astype(np.int64)
+        multipliers = np.asarray(self.layer_multipliers)
+        sizes = np.asarray(self.ngram_heads_vocab_sizes)
+        offsets = np.asarray(self.ngram_heads_offsets)
+        mixed = history * multipliers[0]
         blocks = []
-        for ngram in range(2, self.ngram_size + 1):
-            lo = (ngram - 2) * self.heads_per_ngram
-            hi = lo + self.heads_per_ngram
-            mixed = shifted[0] * self.layer_multipliers[0]
-            for p in range(1, ngram):
-                mixed = mx.bitwise_xor(mixed, shifted[p] * self.layer_multipliers[p])
-            gid = mixed[..., None] % self.ngram_heads_vocab_sizes[lo:hi].reshape(1, 1, -1)
-            blocks.append(gid + self.ngram_heads_offsets[lo:hi].reshape(1, 1, -1))
-        return mx.concatenate(blocks, -1)[:, -n_new:]
+        for shift in range(1, self.ngram_size):
+            mixed = mixed ^ (self._shift_right(history, shift) * multipliers[shift])
+            heads = slice((shift - 1) * self.heads_per_ngram, shift * self.heads_per_ngram)
+            blocks.append(mixed[..., None] % sizes[heads] + offsets[heads])
+        return np.concatenate(blocks, -1)[:, -count:]
 
-    def prefetch(self, gid: mx.array) -> None:
-        self.store.prefetch_rows(gid)
-
-    def __call__(self, ids, prev_context, gid=None):
-        gid = self.indices(ids, prev_context) if gid is None else gid
+    def __call__(self, gid):
         return self.store.get_rows(gid).reshape(*gid.shape[:2], -1)
 
 
@@ -645,8 +633,8 @@ class PLELayer(nn.Module):
             cache[2] = mx.contiguous(full[:, -n:])
         return nn.silu(self.conv1d(full[:, -(n + seq) :]))
 
-    def __call__(self, hidden, ids, prev_ctx, cache, gid=None):
-        emb = self.ple_embedding(ids, prev_ctx, gid).astype(hidden.dtype)
+    def __call__(self, hidden, gid, cache):
+        emb = self.ple_embedding(gid).astype(hidden.dtype)
         key = self.norm_key(self.key_proj(emb)).reshape(*emb.shape[:-1], self.hc, self.d)
         value = self.value_proj(emb)
         query = self.norm_query(hidden).reshape(*hidden.shape[:-1], self.hc, self.d)
@@ -690,9 +678,9 @@ class DecoderLayer(nn.Module):
         x, state, recurrent = self.linear_attn.step(x, state, recurrent)
         return state, recurrent, *self._enter_mlp(_inject(x, hyper, inject))
 
-    def __call__(self, h, rope, mask, cache, idx_cache, ids, prev_ctx, ple_gid=None):
+    def __call__(self, h, rope, mask, cache, idx_cache, ple_gid):
         if self.ple is not None:
-            h = h + self.ple(h, ids, prev_ctx, cache, ple_gid)
+            h = h + self.ple(h, ple_gid, cache)
         single = h.size == h.shape[-1]
         linear = self.layer_type == "linear_attention"
         if single and linear and cache is not None and cache[1] is not None:
@@ -749,19 +737,22 @@ class Qwen4ExpModel(nn.Module):
         attn_cache = cache[first_attention] if first_attention is not None else None
         mask = create_attention_mask(h, [attn_cache] if attn_cache is not None else None)
         ctx_len = self.args.ngram_size - 1
-        eos = _first_eos_token(self.args.eos_token_id)
         pc = cache[self.ple_layer]
-        prev = pc[3] if pc is not None else None
-        prev_ctx = prev if prev is not None else mx.full((ids.shape[0], ctx_len), eos, ids.dtype)
+        if pc is None or pc[3] is None:
+            eos = _first_eos_token(self.args.eos_token_id)
+            context = np.full((ids.shape[0], ctx_len), eos)
+        else:
+            context = np.asarray(pc[3])
+        history = np.concatenate([context, np.asarray(ids)], 1)
         if pc is not None:
-            pc[3] = mx.concatenate([prev_ctx, ids], 1)[:, -ctx_len:]
+            pc[3] = mx.array(history[:, -ctx_len:], dtype=ids.dtype)
         ple_embedding = self.layers[self.ple_layer].ple.ple_embedding
-        ple_gid = ple_embedding.indices(ids, prev_ctx)
-        ple_embedding.prefetch(ple_gid)
+        ple_gid = ple_embedding.indices(history, ids.shape[1])
+        ple_embedding.store.prefetch_rows(ple_gid)
         h = mx.tile(h, (1, 1, self.hc))
         for layer, state in zip(self.layers, cache, strict=True):
             idx_cache = state.indexer if state is not None and hasattr(state, "indexer") else None
-            h = layer(h, self.rope, mask, state, idx_cache, ids, prev_ctx, ple_gid)
+            h = layer(h, self.rope, mask, state, idx_cache, ple_gid)
         return self.hyper_connection_mixer(h)
 
 

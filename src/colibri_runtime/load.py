@@ -73,7 +73,6 @@ def load_model(
             rows_per_shard,
             int(ple_q.get("group_size", 32)),
             int(ple_q.get("bits", bits)),
-            "lru" if cache_policy == "decay" else cache_policy,
             prefetch_ple,
         )
         model = Model(args, experts, ple)
