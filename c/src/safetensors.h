@@ -34,13 +34,17 @@ typedef struct {
     uint64_t nbytes;
 } st_tensor;
 
+// reads this small are latency bound, so they get many more workers
+#define SMALL_READ_BYTES 4096
+#define SMALL_READ_WORKERS 64
+
 typedef struct {
     char **paths;
     int *fds;
     int nfiles;
     st_tensor *tensors;
     size_t ntensors, cap;
-    io_pool pool;
+    io_pool pool, small_pool;
     // io stats
     uint64_t pread_calls;
     uint64_t bytes_read;

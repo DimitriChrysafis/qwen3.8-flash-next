@@ -683,7 +683,6 @@ static int ple_rows_load(qmodel *m, const int64_t *gids, size_t n, float *out,
     qsort(want, missing, sizeof(*want), compare_want);
     ple_read *reads = missing ? xmalloc(PLE_BATCH * sizeof(*reads)) : NULL;
     int status = 0;
-    double started = now_s();
     for (size_t next = 0; next < missing && !status;) {
         size_t count = 0;
         while (count < PLE_BATCH && next < missing && !status) {
@@ -724,7 +723,6 @@ static int ple_rows_load(qmodel *m, const int64_t *gids, size_t n, float *out,
             free(r->raw[0]);
         }
     }
-    m->stats.ple_wait_seconds += now_s() - started;
     free(reads);
     free(want);
     return status;
@@ -1309,60 +1307,71 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
     return 0;
 }
 
-// ple layer: adds to h in place. tokens: current ids; prev_ctx: last 2 tokens
-static int ple_forward(qmodel *m, qlayer *l, float *h, const int64_t *tokens,
-                       int n, const int64_t *prev_ctx, float *scratch, err_t *err) {
+typedef struct {
+    qmodel *m;
+    int64_t *gids;
+    size_t count;
+    float *rows;
+    int status, running;
+    err_t err;
+    pthread_t thread;
+} ple_fetch;
+
+static void *ple_fetch_main(void *arg) {
+    ple_fetch *f = arg;
+    f->status = ple_rows_load(f->m, f->gids, f->count, f->rows, &f->err);
+    return NULL;
+}
+
+// embedding rows depend only on token ids, so read them while earlier layers run
+static int ple_fetch_start(ple_fetch *f, qmodel *m, qlayer *l, const int64_t *tokens, size_t n,
+                           err_t *err) {
+    qcfg *c = &m->cfg;
+    int ctx_len = c->ngram_size - 1, heads = ctx_len * c->heads_per_ngram;
+    int64_t *hist = xmalloc((ctx_len + n) * sizeof(int64_t));
+    for (int i = 0; i < ctx_len; i++) hist[i] = l->has_prev ? l->prev_ctx[i] : c->eos_token_id;
+    memcpy(hist + ctx_len, tokens, n * sizeof(int64_t));
+    memcpy(l->prev_ctx, hist + n, (size_t)ctx_len * sizeof(int64_t));
+    l->has_prev = 1;
+    ngram_geo g = {.ngram_size = c->ngram_size, .heads_per_ngram = c->heads_per_ngram,
+                   .ngram_heads = heads, .vocab_size = c->vocab_size,
+                   .eos_token_id = c->eos_token_id};
+    memcpy(g.sizes, m->ng_sizes, (size_t)heads * sizeof(int64_t));
+    memcpy(g.offsets, m->ng_offsets, (size_t)heads * sizeof(int64_t));
+    memcpy(g.multipliers, m->ng_mult, (size_t)g.ngram_size * sizeof(int64_t));
+    *f = (ple_fetch){.m = m, .count = n * heads};
+    f->gids = xmalloc((ctx_len + n) * heads * sizeof(int64_t));
+    ngram_indices(&g, hist, ctx_len + n, f->gids);
+    memmove(f->gids, f->gids + (size_t)ctx_len * heads, f->count * sizeof(int64_t));
+    free(hist);
+    f->rows = xmalloc(n * c->ple_embed_dim * sizeof(float));
+    int rc = pthread_create(&f->thread, NULL, ple_fetch_main, f);
+    f->running = rc == 0;
+    if (rc) err_set(err, "cannot start PLE reader: %s", strerror(rc));
+    return rc ? -1 : 0;
+}
+
+static int ple_fetch_wait(ple_fetch *f, err_t *err) {
+    if (!f->running) return f->status;
+    double started = now_s();
+    pthread_join(f->thread, NULL);
+    f->m->stats.ple_wait_seconds += now_s() - started;
+    f->running = 0;
+    if (f->status) *err = f->err;
+    return f->status;
+}
+
+// adds the per layer embedding to h in place
+static void ple_forward(qmodel *m, qlayer *l, float *h, const float *emb, int n, float *scratch) {
     qcfg *c = &m->cfg;
     int d = c->hidden_size;
     int hc = c->hc_count;
     int hc_dim = hc * d;
-    // build history: prev_ctx (2) + tokens
-    int ctx_len = c->ngram_size - 1;
-    int64_t *hist = xmalloc((size_t)(ctx_len + n) * sizeof(int64_t));
-    for (int i = 0; i < ctx_len; i++) hist[i] = prev_ctx[i];
-    memcpy(hist + ctx_len, tokens, (size_t)n * sizeof(int64_t));
-    // compute gids for the last n positions
-    int64_t *gids = xmalloc((size_t)(ctx_len + n) * ((c->ngram_size - 1) * c->heads_per_ngram) * sizeof(int64_t));
-    {
-        ngram_geo g;
-        memset(&g, 0, sizeof(g));
-        g.ngram_size = c->ngram_size;
-        g.heads_per_ngram = c->heads_per_ngram;
-        g.ngram_heads = (c->ngram_size - 1) * c->heads_per_ngram;
-        g.vocab_size = c->vocab_size;
-        g.eos_token_id = c->eos_token_id;
-        memcpy(g.sizes, m->ng_sizes, (size_t)g.ngram_heads * sizeof(int64_t));
-        memcpy(g.offsets, m->ng_offsets, (size_t)g.ngram_heads * sizeof(int64_t));
-        memcpy(g.multipliers, m->ng_mult, (size_t)g.ngram_size * sizeof(int64_t));
-        ngram_indices(&g, hist, (size_t)(ctx_len + n), gids);
-        // take last n positions
-        memmove(gids, gids + (size_t)ctx_len * g.ngram_heads, (size_t)n * g.ngram_heads * sizeof(int64_t));
-        {
-            const char *dd = getenv("QWEN_DUMP_DIR");
-            if (dd) {
-                char path[1024];
-                snprintf(path, sizeof(path), "%s/ple_gids_n%zu.bin", dd, (size_t)n);
-                FILE *f = fopen(path, "wb");
-                if (f) {
-                    fwrite(gids, sizeof(int64_t), (size_t)n * g.ngram_heads, f);
-                    fclose(f);
-                }
-            }
-        }
-    }
-    // gather rows -> emb [n, nhead * row_width] = [n, ple_embed_dim]
-    int nhead = (c->ngram_size - 1) * c->heads_per_ngram;
-    float *emb = scratch;
-    float *key = emb + (size_t)n * c->ple_embed_dim;           // [n, hc_dim]
+    float *key = scratch;                                      // [n, hc_dim]
     float *value = key + (size_t)n * hc_dim;                   // [n, d]
     float *query = value + (size_t)n * d;                      // [n, hc_dim]
     float *gated = query + (size_t)n * hc_dim;                 // [n, hc_dim]
     float *conv_in = gated + (size_t)n * hc_dim;               // [ple_state_len + n, hc_dim]
-    if (ple_rows_load(m, gids, (size_t)n * nhead, emb, err) != 0) {
-        free(hist);
-        free(gids);
-        return -1;
-    }
     {
         const char *dd = getenv("QWEN_DUMP_DIR");
         if (dd) {
@@ -1425,21 +1434,8 @@ static int ple_forward(qmodel *m, qlayer *l, float *h, const int64_t *tokens,
                                 (size_t)state_len, conv_out);
         kernel_silu(conv_out, (size_t)n * hc_dim, conv_out);
         
-        float *ple_delta = xmalloc((size_t)n * hc_dim * sizeof(float));
-        for (int t = 0; t < n; t++) {
-            for (int i = 0; i < hc_dim; i++) {
-                float d = gated[(size_t)t * hc_dim + i] + conv_out[(size_t)t * hc_dim + i];
-                ple_delta[(size_t)t * hc_dim + i] = d;
-                h[(size_t)t * hc_dim + i] += d;
-            }
-            (void)0;
-        }
-        
-        free(ple_delta);
+        for (size_t i = 0; i < (size_t)n * hc_dim; i++) h[i] += gated[i] + conv_out[i];
     }
-    free(hist);
-    free(gids);
-    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1495,6 +1491,7 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
     size_t scratch_bytes = (size_t)n * hc_dim * 2 + max_fn_scratch + (size_t)n * 1024;
     float *scratch = xmalloc(scratch_bytes * sizeof(float));
     int status = -1;
+    ple_fetch fetch = {0};
     // embed: gather + dequant
     float *h = scratch; // [n, hc_dim]
     float *h2 = h + (size_t)n * hc_dim;
@@ -1537,22 +1534,14 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
     }
     // per layer
     
+    if (ple_fetch_start(&fetch, m, &m->layers[c->ple_layer], tokens, n, err) != 0) goto out;
     float *fn_scratch = h2 + (size_t)n * hc_dim;
     for (int i = 0; i < c->n_layers; i++) {
         qlayer *l = &m->layers[i];
         // ple first
         if (i == c->ple_layer) {
-            int64_t prev[2] = {c->eos_token_id, c->eos_token_id};
-            if (l->has_prev) {
-                prev[0] = l->prev_ctx[0];
-                prev[1] = l->prev_ctx[1];
-            }
-            if (ple_forward(m, l, h, tokens, (int)n, prev, fn_scratch, err) != 0) goto out;
-            
-            // update prev ctx
-            l->prev_ctx[0] = n > 1 ? tokens[n - 2] : prev[1];
-            l->prev_ctx[1] = tokens[n - 1];
-            l->has_prev = 1;
+            if (ple_fetch_wait(&fetch, err) != 0) goto out;
+            ple_forward(m, l, h, fetch.rows, (int)n, fn_scratch);
         }
         // attention / deltanet with hyper connections
         float *mixed = h2;               // [n, d]
@@ -1648,6 +1637,9 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
     else m->stats.prefill_calls++;
     status = 0;
 out:
+    if (fetch.running) pthread_join(fetch.thread, NULL);
+    free(fetch.gids);
+    free(fetch.rows);
     free(scratch);
     m->stats.forward_seconds += now_s() - t0;
     return status;
