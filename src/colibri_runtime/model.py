@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import math
 import weakref
-from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -467,21 +466,23 @@ class StreamedSparseMoeBlock(nn.Module):
     def _batched(self, x, routes, unique_ids, weights, shared):
         flat_x = x.reshape(-1, x.shape[-1])
         order = np.argsort(routes, axis=None, kind="stable")
-        starts = np.searchsorted(routes.reshape(-1), unique_ids, sorter=order).tolist()
-        counts = np.diff([*starts, routes.size]).tolist()
-        spans = dict(zip(unique_ids, zip(starts, counts, strict=True), strict=True))
+        starts = np.searchsorted(routes.reshape(-1), unique_ids, sorter=order)
+        counts = np.diff(starts, append=routes.size)
+        lookup = {expert: i for i, expert in enumerate(unique_ids)}
         positions = []
         results = []
         for experts, slots in self.store.iter_ready(self.layer_idx, unique_ids):
-            by_count = defaultdict(list)
-            for expert, slot in zip(experts, slots, strict=True):
-                start, count = spans[expert]
-                by_count[count].append((start, slot))
+            members = [lookup[expert] for expert in experts]
+            start, count, slots = starts[members], counts[members], np.array(slots)
             ready = []
-            for count, group in by_count.items():
-                rows = order[np.array([start for start, _ in group])[:, None] + np.arange(count)]
-                selected = flat_x[mx.array(rows // self.top_k)]
-                result = self.store.slab(selected, [slot for _, slot in group])
+            for bit in range(int(count.max()).bit_length()):
+                size = 1 << bit
+                chosen = np.flatnonzero(count & size)
+                if not chosen.size:
+                    continue
+                offset = start[chosen] + (count[chosen] >> (bit + 1) << (bit + 1))
+                rows = order[offset[:, None] + np.arange(size)]
+                result = self.store.slab(flat_x[mx.array(rows // self.top_k)], slots[chosen])
                 positions.append(rows.reshape(-1))
                 ready.append(result.reshape(-1, x.shape[-1]))
             self.store.hold(self.layer_idx, experts, ready)
