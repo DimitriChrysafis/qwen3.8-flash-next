@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import weakref
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
@@ -12,7 +13,7 @@ from mlx_lm.models.base import BaseModelArgs, create_attention_mask, scaled_dot_
 from mlx_lm.models.cache import ArraysCache, KVCache, _BaseCache
 from mlx_lm.models.gated_delta import gated_delta_update
 
-from .streaming import ExpertStore, PLEStore
+from .streaming import ExpertStore, PLEStore, mix_experts
 
 
 def _first_eos_token(eos_token_id: int | list[int]) -> int:
@@ -364,25 +365,18 @@ class GatedDeltaNet(nn.Module):
         self.norm = RMSNormGated(self.dv, args.rms_norm_eps, args.output_gate_type)
         self.out_proj = nn.Linear(self.value_dim, d, bias=False)
 
-    def __call__(self, x, cache):
+    def step(self, x, state, recurrent):
         bsz, seq, _ = x.shape
         mixed = self.in_proj_qkv(x)
         z = self.in_proj_z(x).reshape(bsz, seq, self.n_v, self.dv)
         b, a = self.in_proj_b(x), self.in_proj_a(x)
-        state = (
-            cache[0]
-            if cache is not None and cache[0] is not None
-            else mx.zeros((bsz, self.conv_kernel_size - 1, self.conv_dim), dtype=x.dtype)
-        )
         conv_input = mx.concatenate([state, mixed], 1)
-        if cache is not None:
-            cache[0] = mx.contiguous(conv_input[:, -(self.conv_kernel_size - 1) :])
+        state = mx.contiguous(conv_input[:, -(self.conv_kernel_size - 1) :])
         conv = nn.silu(self.conv1d(conv_input))
         q, k, v = mx.split(conv, [self.key_dim, 2 * self.key_dim], -1)
         q = _l2norm(q.reshape(bsz, seq, self.n_k, self.dk)) * self.dk**-0.5
         k = _l2norm(k.reshape(bsz, seq, self.n_k, self.dk))
         v = v.reshape(bsz, seq, self.n_v, self.dv)
-        recurrent = cache[1] if cache is not None else None
         out, recurrent = gated_delta_update(
             q,
             k,
@@ -395,10 +389,17 @@ class GatedDeltaNet(nn.Module):
             None,
             use_kernel=not self.training and self.dk >= 32,
         )
+        return self.out_proj(self.norm(out, z).reshape(bsz, seq, -1)), state, recurrent
+
+    def __call__(self, x, cache):
+        state = cache[0] if cache is not None else None
+        if state is None:
+            state = mx.zeros((x.shape[0], self.conv_kernel_size - 1, self.conv_dim), dtype=x.dtype)
+        out, state, recurrent = self.step(x, state, cache[1] if cache is not None else None)
         if cache is not None:
-            cache[1] = recurrent
-            cache.advance(seq)
-        return self.out_proj(self.norm(out, z).reshape(bsz, seq, -1))
+            cache[0], cache[1] = state, recurrent
+            cache.advance(x.shape[1])
+        return out
 
 
 class MLP(nn.Module):
@@ -423,55 +424,72 @@ class StreamedSparseMoeBlock(nn.Module):
         self.gate = nn.Linear(args.hidden_size, args.num_experts, bias=False)
         self.shared_expert = MLP(args.hidden_size, args.shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(args.hidden_size, 1, bias=False)
+        self._compiled_route = mx.compile(self._route)
 
-    def __call__(self, x):
+    def _route(self, x):
         logits = self.gate(x.astype(mx.float32))
         idx = mx.argpartition(-logits, self.top_k - 1, -1)[..., : self.top_k]
         weights = mx.softmax(mx.take_along_axis(logits, idx, -1), -1, precise=True)
         shared = mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
+        return logits, idx, weights, shared
+
+    def __call__(self, x):
+        single = x.size == x.shape[-1]
+        logits, idx, weights, shared = (self._compiled_route if single else self._route)(x)
         mx.async_eval(idx, weights, logits)
         self.store.lookahead.start(shared)
         mx.eval(idx, weights, logits)
         self.store.fence()
-        idx_np = np.asarray(idx).reshape(-1, self.top_k)
-        flat_x = x.reshape(-1, x.shape[-1])
-        flat_ids = idx_np.reshape(-1)
-        order = np.argsort(flat_ids, kind="stable")
-        unique_ids_arr, starts, counts = np.unique(
-            flat_ids[order], return_index=True, return_counts=True
-        )
-        unique_ids = unique_ids_arr.tolist()
-        spans = dict(
-            zip(unique_ids, zip(starts.tolist(), counts.tolist(), strict=True), strict=True)
-        )
-        single = flat_x.shape[0] == 1
+        routes = np.asarray(idx).reshape(-1, self.top_k)
+        unique_ids = routes[0].tolist() if single else np.unique(routes).tolist()
         self.store.prepare(self.layer_idx, unique_ids)
         self.store.on_block_enter(self.layer_idx, x)
-        self.store.record_route(self.layer_idx, idx_np)
+        self.store.record_route(self.layer_idx, routes)
         self.store.lookahead.observe(self.layer_idx, logits)
         self.store.prefetch_predictions(self.layer_idx, unique_ids)
+        experts = self._single if single else self._batched
+        return experts(x, routes, unique_ids, weights, shared)
+
+    def _single(self, x, routes, unique_ids, weights, shared):
+        order = []
+        results = []
+        for experts, slots in self.store.iter_ready(self.layer_idx, unique_ids, merge=True):
+            if len(experts) == self.top_k:
+                out = self.store.slab.mix(x, mx.array(slots, dtype=mx.uint32), weights, shared)
+                self.store.hold(self.layer_idx, experts, [out])
+                return out
+            results.append(self.store.slab(x.reshape(1, 1, -1), slots)[:, 0])
+            self.store.hold(self.layer_idx, experts, results[-1:])
+            order.extend(experts)
+        inverse = mx.array([order.index(expert) for expert in unique_ids])
+        return mix_experts(mx.concatenate(results)[inverse], weights, shared)
+
+    def _batched(self, x, routes, unique_ids, weights, shared):
+        flat_x = x.reshape(-1, x.shape[-1])
+        order = np.argsort(routes, axis=None, kind="stable")
+        starts = np.searchsorted(routes.reshape(-1), unique_ids, sorter=order).tolist()
+        counts = np.diff([*starts, routes.size]).tolist()
+        spans = dict(zip(unique_ids, zip(starts, counts, strict=True), strict=True))
         positions = []
         results = []
-        for experts, slots in self.store.iter_ready(self.layer_idx, unique_ids, merge=single):
+        for experts, slots in self.store.iter_ready(self.layer_idx, unique_ids):
             by_count = defaultdict(list)
             for expert, slot in zip(experts, slots, strict=True):
                 start, count = spans[expert]
                 by_count[count].append((start, slot))
+            ready = []
             for count, group in by_count.items():
                 rows = order[np.array([start for start, _ in group])[:, None] + np.arange(count)]
-                selected = flat_x[None] if single else flat_x[mx.array(rows // self.top_k)]
+                selected = flat_x[mx.array(rows // self.top_k)]
                 result = self.store.slab(selected, [slot for _, slot in group])
                 positions.append(rows.reshape(-1))
-                results.append(result.reshape(-1, x.shape[-1]))
-            self.store.hold(self.layer_idx, experts, results[-len(by_count) :])
-            if not single:
-                mx.async_eval(results[-len(by_count) :])
-        inverse = np.empty(flat_ids.size, dtype=np.int32)
-        inverse[np.concatenate(positions)] = np.arange(flat_ids.size, dtype=np.int32)
-        routed = mx.concatenate(results)[mx.array(inverse)].reshape(-1, self.top_k, x.shape[-1])
-        routed = (routed * weights.reshape(-1, self.top_k)[..., None]).sum(1)
-        routed = routed.astype(x.dtype).reshape(x.shape)
-        return routed + shared
+                ready.append(result.reshape(-1, x.shape[-1]))
+            self.store.hold(self.layer_idx, experts, ready)
+            mx.async_eval(ready)
+            results.extend(ready)
+        inverse = np.empty(routes.size, dtype=np.int32)
+        inverse[np.concatenate(positions)] = np.arange(routes.size, dtype=np.int32)
+        return mix_experts(mx.concatenate(results)[mx.array(inverse)], weights, shared)
 
 
 class GatedResidual(nn.Module):
@@ -638,6 +656,10 @@ class PLELayer(nn.Module):
         return gated + self._short_conv(self.norm_conv(gated), cache)
 
 
+def _inject(x, hyper, inject):
+    return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
+
+
 class DecoderLayer(nn.Module):
     def __init__(self, args: TextArgs, index: int, experts: ExpertStore, ple_store: PLEStore):
         super().__init__()
@@ -652,27 +674,48 @@ class DecoderLayer(nn.Module):
         self.attn_hyper_connection = GatedResidual(args)
         self.mlp_hyper_connection = GatedResidual(args)
 
+        self.following = None
+        self._compiled_enter_mlp = mx.compile(self._enter_mlp)
+        self._compiled_linear_step = mx.compile(self._linear_step)
+
     def route_logits(self, h):
         return self.mlp.gate(self.mlp_hyper_connection(h)[0].astype(mx.float32))
 
-    def __call__(
-        self, h, rope, mask, cache, idx_cache, ids, prev_ctx, ple_gid=None, following=None
-    ):
+    def _enter_mlp(self, h):
+        guess = () if self.following is None else (self.following().route_logits(h),)
+        return *self.mlp_hyper_connection(h), *guess
+
+    def _linear_step(self, h, state, recurrent):
+        x, hyper, inject = self.attn_hyper_connection(h)
+        x, state, recurrent = self.linear_attn.step(x, state, recurrent)
+        return state, recurrent, *self._enter_mlp(_inject(x, hyper, inject))
+
+    def __call__(self, h, rope, mask, cache, idx_cache, ids, prev_ctx, ple_gid=None):
         if self.ple is not None:
             h = h + self.ple(h, ids, prev_ctx, cache, ple_gid)
-        x, hyper, inject = self.attn_hyper_connection(h)
-        x = (
-            self.linear_attn(x, cache)
-            if self.layer_type == "linear_attention"
-            else self.self_attn(x, rope, mask, cache, idx_cache)
-        )
-        h = hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
-        x, hyper, inject = self.mlp_hyper_connection(h)
-        store = self.mlp.store
-        if following is not None and store.prefetch_count and h.shape[:2] == (1, 1):
-            store.lookahead.propose(following.mlp.layer_idx, following.route_logits(h))
-        x = self.mlp(x)
-        return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
+        single = h.size == h.shape[-1]
+        linear = self.layer_type == "linear_attention"
+        if single and linear and cache is not None and cache[1] is not None:
+            cache[0], cache[1], x, hyper, inject, *guess = self._compiled_linear_step(
+                h, cache[0], cache[1]
+            )
+            cache.advance(1)
+        else:
+            x, hyper, inject = self.attn_hyper_connection(h)
+            x = (
+                self.linear_attn(x, cache)
+                if linear
+                else self.self_attn(x, rope, mask, cache, idx_cache)
+            )
+            h = _inject(x, hyper, inject)
+            if single:
+                x, hyper, inject, *guess = self._compiled_enter_mlp(h)
+            else:
+                x, hyper, inject = self.mlp_hyper_connection(h)
+                guess = ()
+        if guess:
+            self.mlp.store.lookahead.propose(self.mlp.layer_idx + 1, guess[0])
+        return _inject(self.mlp(x), hyper, inject)
 
 
 class Qwen4ExpModel(nn.Module):
@@ -683,6 +726,9 @@ class Qwen4ExpModel(nn.Module):
         self.layers = [
             DecoderLayer(args, i, experts, ple_store) for i in range(args.num_hidden_layers)
         ]
+        if experts is not None and experts.prefetch_count:
+            for layer, following in zip(self.layers, self.layers[1:], strict=False):
+                layer.following = weakref.ref(following)
         self.hyper_connection_mixer = GatedResidual(args, False)
         self.rope = RotaryEmbedding(
             int(args.head_dim * args.partial_rotary_factor), args.rope_theta
@@ -713,11 +759,9 @@ class Qwen4ExpModel(nn.Module):
         ple_gid = ple_embedding.indices(ids, prev_ctx)
         ple_embedding.prefetch(ple_gid)
         h = mx.tile(h, (1, 1, self.hc))
-        for layer, state, following in zip(
-            self.layers, cache, [*self.layers[1:], None], strict=True
-        ):
+        for layer, state in zip(self.layers, cache, strict=True):
             idx_cache = state.indexer if state is not None and hasattr(state, "indexer") else None
-            h = layer(h, self.rope, mask, state, idx_cache, ids, prev_ctx, ple_gid, following)
+            h = layer(h, self.rope, mask, state, idx_cache, ids, prev_ctx, ple_gid)
         return self.hyper_connection_mixer(h)
 
 

@@ -52,6 +52,12 @@ class StreamStats:
     unique_rows: int = 0
 
 
+def mix_experts(outputs: mx.array, weights: mx.array, shared: mx.array) -> mx.array:
+    routed = outputs.reshape(-1, weights.shape[-1], shared.shape[-1])
+    routed = (routed * weights.reshape(-1, weights.shape[-1])[..., None]).sum(1)
+    return routed.astype(shared.dtype).reshape(shared.shape) + shared
+
+
 class ExpertSlab:
     def __init__(
         self,
@@ -89,6 +95,7 @@ class ExpertSlab:
                 buffers.append(tensors[suffix])
         mx.eval(buffers)
         self.pool = index.open_pool(buffers, groups)
+        self.mix = mx.compile(self._mix)
 
     def _linear(self, x: mx.array, tensors: dict[str, mx.array], ids: mx.array) -> mx.array:
         if "scales" not in tensors:
@@ -105,7 +112,12 @@ class ExpertSlab:
         )
 
     def __call__(self, x: mx.array, slots: Sequence[int]) -> mx.array:
-        ids = mx.array(slots, dtype=mx.uint32)
+        return self._apply(x, mx.array(slots, dtype=mx.uint32))
+
+    def _mix(self, x: mx.array, ids: mx.array, weights: mx.array, shared: mx.array) -> mx.array:
+        return mix_experts(self._apply(x.reshape(1, 1, -1), ids), weights, shared)
+
+    def _apply(self, x: mx.array, ids: mx.array) -> mx.array:
         gate, up = self._linear(x[None], self._inner, mx.stack([ids * 2, ids * 2 + 1]))
         return self._linear(nn.silu(gate) * up, self._outer, ids).astype(x.dtype)
 
@@ -143,7 +155,7 @@ class RouteLookahead:
     def propose(self, layer: int, logits: mx.array) -> None:
         self._pending = (layer, logits)
 
-    def start(self, *others) -> None:
+    def start(self, *others: mx.array) -> None:
         pending = () if self._pending is None else (self._pending[1],)
         mx.async_eval(*pending, *others)
 
