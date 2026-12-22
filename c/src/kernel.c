@@ -1,5 +1,6 @@
 #include "kernel.h"
 
+#define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 #include <arm_neon.h>
 #include <dispatch/dispatch.h>
@@ -10,6 +11,8 @@
 #include "util.h"
 
 #define Q4_THREAD_MIN (1 << 19)
+#define Q4_UNPACK_MIN 8
+#define Q4_UNPACK_ROWS 64
 
 static float sum_squares(const float *x, size_t n) {
     float ss;
@@ -310,26 +313,62 @@ static inline __attribute__((always_inline)) void dot_q4(
                                                            vaddq_f32(total[t][2], total[t][3])));
 }
 
+static void row_scales(const q4_job *j, int n, float *scales, float *biases) {
+    int groups = j->K / j->group_size;
+    size_t row = (size_t)n * groups;
+    if (!j->bf16) {
+        memcpy(scales, (const float *)j->scales + row, (size_t)groups * sizeof(float));
+        memcpy(biases, (const float *)j->biases + row, (size_t)groups * sizeof(float));
+        return;
+    }
+    for (int g = 0; g < groups; g++) {
+        scales[g] = bf16_to_f32(((const uint16_t *)j->scales)[row + g]);
+        biases[g] = bf16_to_f32(((const uint16_t *)j->biases)[row + g]);
+    }
+}
+
+// decoding a row costs the same for any number of tokens, so larger batches
+// decode a few rows at a time and hand them to sgemm
+static void q4_unpacked(const q4_job *j, int first, int last) {
+    int groups = j->K / j->group_size;
+    float scales[groups], biases[groups];
+    float *dense = xmalloc((size_t)Q4_UNPACK_ROWS * j->K * sizeof(float));
+    enum BLAS_THREADING before = BLASGetThreading();
+    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+    for (int at = first; at < last; at += Q4_UNPACK_ROWS) {
+        int rows = last - at < Q4_UNPACK_ROWS ? last - at : Q4_UNPACK_ROWS;
+        float *out = dense;
+        for (int n = at; n < at + rows; n++) {
+            const uint8_t *w = (const uint8_t *)(j->W + (size_t)n * (j->K / 8));
+            row_scales(j, n, scales, biases);
+            for (int g = 0; g < groups; g++) {
+                float32x4_t bias = vdupq_n_f32(biases[g]);
+                for (int i = 0; i < j->group_size; i += 32, w += 16, out += 32) {
+                    float32x4_t q[8];
+                    widen_q4(w, q);
+                    for (int v = 0; v < 8; v++) vst1q_f32(out + v * 4, vfmaq_n_f32(bias, q[v], scales[g]));
+                }
+            }
+        }
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, j->M, rows, j->K, 1, j->A, j->K,
+                    dense, j->K, 0, j->C + at, j->N);
+    }
+    BLASSetThreading(before);
+    free(dense);
+}
+
 static void q4_rows(void *context, size_t chunk) {
     const q4_job *j = context;
     int groups = j->K / j->group_size;
     int first = (int)chunk * j->chunk;
     int last = first + j->chunk < j->N ? first + j->chunk : j->N;
-    float wide[2 * groups];
+    if (j->M >= Q4_UNPACK_MIN) {
+        q4_unpacked(j, first, last);
+        return;
+    }
+    float scales[groups], biases[groups];
     for (int n = first; n < last; n++) {
-        size_t row = (size_t)n * groups;
-        const float *scales = wide, *biases = wide + groups;
-        if (j->bf16) {
-            const uint16_t *s = (const uint16_t *)j->scales + row;
-            const uint16_t *b = (const uint16_t *)j->biases + row;
-            for (int g = 0; g < groups; g++) {
-                wide[g] = bf16_to_f32(s[g]);
-                wide[groups + g] = bf16_to_f32(b[g]);
-            }
-        } else {
-            scales = (const float *)j->scales + row;
-            biases = (const float *)j->biases + row;
-        }
+        row_scales(j, n, scales, biases);
         const uint8_t *w = (const uint8_t *)(j->W + (size_t)n * (j->K / 8));
         for (int m = 0; m < j->M; m += 4) {
             const float *a = j->A + (size_t)m * j->K;
@@ -354,13 +393,15 @@ static void run_q4(q4_job *job, int threaded) {
         fprintf(stderr, "gemm_q4: group size %d is not a multiple of 32\n", job->group_size);
         abort();
     }
-    int groups = job->K / job->group_size;
-    float *xsum = xmalloc((size_t)job->M * groups * sizeof(float));
-    for (size_t g = 0; g < (size_t)job->M * groups; g++)
+    int unpack = job->M >= Q4_UNPACK_MIN;
+    size_t groups = unpack ? 0 : (size_t)job->M * (job->K / job->group_size);
+    float *xsum = xmalloc(groups * sizeof(float));
+    for (size_t g = 0; g < groups; g++)
         vDSP_sve(job->A + g * job->group_size, 1, &xsum[g], (vDSP_Length)job->group_size);
     job->xsum = xsum;
     size_t work = (size_t)job->M * job->N * job->K;
-    job->chunk = threaded && work > Q4_THREAD_MIN ? (job->N + 63) / 64 : job->N;
+    if (!threaded || work <= Q4_THREAD_MIN) job->chunk = job->N;
+    else job->chunk = unpack ? Q4_UNPACK_ROWS : (job->N + 63) / 64;
     size_t chunks = (size_t)((job->N + job->chunk - 1) / job->chunk);
     if (chunks > 1) {
         dispatch_apply_f(chunks, DISPATCH_APPLY_AUTO, job, q4_rows);
