@@ -697,11 +697,8 @@ class DecoderLayer(nn.Module):
                 else self.self_attn(x, rope, mask, cache, idx_cache)
             )
             h = _inject(x, hyper, inject)
-            if single:
-                x, hyper, inject, *guess = self._compiled_enter_mlp(h)
-            else:
-                x, hyper, inject = self.mlp_hyper_connection(h)
-                guess = ()
+            enter_mlp = self._compiled_enter_mlp if single else self._enter_mlp
+            x, hyper, inject, *guess = enter_mlp(h)
         if guess:
             self.mlp.store.lookahead.propose(self.mlp.layer_idx + 1, guess[0])
         return _inject(self.mlp(x), hyper, inject)

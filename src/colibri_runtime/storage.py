@@ -357,9 +357,14 @@ class SafeTensorIndex:
             row_bytes if stride is None else stride,
         )
 
-    def open_pool(self, buffers: Sequence[Any], groups: Sequence[Sequence[Segment]]) -> Any:
+    def open_pool(
+        self,
+        buffers: Sequence[Any],
+        groups: Sequence[Sequence[Segment]],
+        workers: int | None = None,
+    ) -> Any:
         self._ensure_open()
-        pool = getattr(_rowio, "Pool", RowPool)(self.workers, buffers, groups)
+        pool = getattr(_rowio, "Pool", RowPool)(workers or self.workers, buffers, groups)
         self._pools.append(pool)
         return pool
 

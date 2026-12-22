@@ -365,20 +365,22 @@ class ExpertCache:
                 return top[3]
         return None
 
-    def evict(self, keep: Container[Hashable] = ()) -> tuple[Hashable, Any] | None:
+    def evict(self, count: int, keep: Container[Hashable] = ()) -> list[tuple[Hashable, Any]]:
         with self._lock:
             held = []
-            while (victim := self._victim()) is not None and victim in keep:
-                self.pin(victim)
-                held.append(victim)
-            entry = None
-            if victim is not None:
+            evicted = []
+            while len(evicted) < count and (victim := self._victim()) is not None:
+                if victim in keep:
+                    self.pin(victim)
+                    held.append(victim)
+                    continue
                 entry = self._items.pop(victim)
                 self._remove_entry_accounting(victim, entry)
                 self.stats.evictions += 1
+                evicted.append((victim, entry.value))
             for key in held:
                 self.unpin(key)
-            return None if entry is None else (victim, entry.value)
+            return evicted
 
     def _evict_if_needed(self) -> None:
         while self._over():

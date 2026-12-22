@@ -80,3 +80,13 @@ def test_ngram_disk_cache(tmp_path) -> None:
         assert db.count() == 1
     with pytest.raises(RuntimeError, match="closed"):
         db.count()
+
+
+def test_evict_returns_coldest_entries_and_skips_kept():
+    cache = ExpertCache(max_bytes=5, policy="decay")
+    for key, score in zip("abcde", (3, 1, 4, 2, 5), strict=True):
+        cache.put(key, key.upper(), 1)
+        cache.rescore(key, score)
+    assert cache.evict(2, {"b"}) == [("d", "D"), ("a", "A")]
+    assert cache.evict(9, {"b"}) == [("c", "C"), ("e", "E")]
+    assert cache.evict(1) == [("b", "B")]

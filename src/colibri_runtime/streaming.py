@@ -22,6 +22,7 @@ HOT_ROUTES = 4
 LOOKAHEAD_RATE = 0.1
 DECAY_BITS = -math.log2(0.95)
 LOAD_CHUNK = 32
+PLE_WORKERS = 64
 
 
 @dataclass(slots=True)
@@ -98,7 +99,7 @@ class ExpertSlab:
             bits=self.bits,
         )
 
-    def __call__(self, x: mx.array, slots: Sequence[int]) -> mx.array:
+    def __call__(self, x: mx.array, slots: Sequence[int] | np.ndarray) -> mx.array:
         return self._apply(x, mx.array(slots, dtype=mx.uint32))
 
     def _mix(self, x: mx.array, ids: mx.array, weights: mx.array, shared: mx.array) -> mx.array:
@@ -150,23 +151,27 @@ class RouteLookahead:
         pending, self._pending = self._pending, None
         if pending is None or pending[0] != layer:
             return []
-        raw = np.array(pending[1], dtype=np.float32).reshape(-1)
-        raw -= raw.mean()
+        raw = self._centered(pending[1])
         self._raw[layer] = raw
         scores = raw + self._bias[layer]
-        count = min(count, scores.size)
-        best = np.argpartition(-scores, count - 1)[:count]
-        return best[np.argsort(-scores[best])].tolist()
+        count = min(count, scores.shape[1])
+        best = np.argpartition(-scores, count - 1, axis=-1)[:, :count]
+        votes = np.bincount(best.reshape(-1), minlength=scores.shape[1])
+        return np.lexsort((-scores.max(0), -votes))[: np.count_nonzero(votes)].tolist()
 
     def observe(self, layer: int, logits: mx.array) -> None:
         raw = self._raw.pop(layer, None)
         if raw is None:
             return
-        actual = np.array(logits, dtype=np.float32).reshape(-1)
-        actual -= actual.mean()
-        self._seen[layer] += 1
-        rate = max(LOOKAHEAD_RATE, 1 / self._seen[layer])
-        self._bias[layer] += rate * (actual - raw - self._bias[layer])
+        tokens = len(raw)
+        self._seen[layer] += tokens
+        rate = max(1 - (1 - LOOKAHEAD_RATE) ** tokens, tokens / self._seen[layer])
+        drift = (self._centered(logits) - raw).mean(0)
+        self._bias[layer] += rate * (drift - self._bias[layer])
+
+    def _centered(self, logits: mx.array) -> np.ndarray:
+        out = np.array(logits, dtype=np.float32).reshape(-1, self._bias.shape[1])
+        return out - out.mean(-1, keepdims=True)
 
 
 def expert_tensor(layer: int, projection: str, suffix: str) -> str:
@@ -278,22 +283,24 @@ class ExpertStore:
         if self._closed:
             raise RuntimeError("expert store is closed")
 
-    def _take_slot(self, prefetch: bool) -> int | None:
-        if not self._free and self._draining:
+    def _take_slots(self, count: int, prefetch: bool) -> list[int]:
+        if len(self._free) < count and self._draining:
             self._drain()
-        if self._free:
-            return self._free.pop()
-        victim = self.cache.evict(self._needed | self._busy)
-        if victim is None and self._busy and not prefetch:
+        slots = [self._free.pop() for _ in range(min(count, len(self._free)))]
+        slots += self._evict(count - len(slots), self._needed | self._busy)
+        if len(slots) < count and self._busy and not prefetch:
             self.fence()
-            victim = self.cache.evict(self._needed)
-        if victim is None:
-            return None
-        key, value = victim
-        if key in self._prefetched_ready:
-            self._prefetched_ready.discard(key)
-            self.stats.prefetch_wasted += 1
-        return value.slot
+            slots += self._evict(count - len(slots), self._needed)
+        return slots
+
+    def _evict(self, count: int, keep: set[ExpertKey]) -> list[int]:
+        slots = []
+        for key, value in self.cache.evict(count, keep) if count > 0 else ():
+            if key in self._prefetched_ready:
+                self._prefetched_ready.discard(key)
+                self.stats.prefetch_wasted += 1
+            slots.append(value.slot)
+        return slots
 
     def _drain(self) -> None:
         busy = []
@@ -336,26 +343,22 @@ class ExpertStore:
     ) -> dict[ExpertKey, ExpertLoad]:
         self._ensure_open()
         keys = dict.fromkeys(self._validate_key(layer, expert) for expert in experts)
-        limit = self._max_speculative - len(self._future_prefetch) if prefetch else len(keys)
-        slots: dict[ExpertKey, int] = {}
-        for key in keys:
-            if key in self._futures or self.cache.peek(key) is not None:
-                continue
-            slot = self._take_slot(prefetch) if len(slots) < limit else None
-            if slot is None:
-                break
-            slots[key] = slot
-        if not slots:
-            return {}
-        rows = [expert for _, expert in slots]
-        ticket = self.slab.pool.load(layer, rows, list(slots.values()), prefetch)
-        load = ExpertLoad(ticket, slots, prefetch)
-        for key in slots:
-            self._futures[key] = load
+        missing = [k for k in keys if k not in self._futures and self.cache.peek(k) is None]
         if prefetch:
-            self._future_prefetch.update(slots)
-            self.stats.prefetch_submitted += len(slots)
-        return dict.fromkeys(slots, load)
+            missing = missing[: max(0, self._max_speculative - len(self._future_prefetch))]
+        placed = list(zip(missing, self._take_slots(len(missing), prefetch), strict=False))
+        started: dict[ExpertKey, ExpertLoad] = {}
+        size = 1 if prefetch else LOAD_CHUNK
+        for start in range(0, len(placed), size):
+            chunk = dict(placed[start : start + size])
+            rows = [expert for _, expert in chunk]
+            ticket = self.slab.pool.load(layer, rows, list(chunk.values()), prefetch)
+            started.update(dict.fromkeys(chunk, ExpertLoad(ticket, chunk, prefetch)))
+        self._futures.update(started)
+        if prefetch:
+            self._future_prefetch.update(started)
+            self.stats.prefetch_submitted += len(started)
+        return started
 
     def request(self, layer: int, expert: int, prefetch: bool = False) -> ExpertLoad | None:
         self._ensure_open()
@@ -368,9 +371,7 @@ class ExpertStore:
         self._needed = {self._validate_key(layer, expert) for expert in experts}
         self._cancel_stale(layer)
         self._harvest_prefetches()
-        missing = sorted(e for e in experts if self.cache.peek((layer, e)) is None)
-        for start in range(0, len(missing), LOAD_CHUNK):
-            self.request_many(layer, missing[start : start + LOAD_CHUNK])
+        self.request_many(layer, sorted(experts))
 
     def _finish(self, load: ExpertLoad) -> None:
         started = time.perf_counter()
@@ -432,18 +433,23 @@ class ExpertStore:
         self._ensure_open()
         remaining = list(experts)
         while remaining:
-            batches: dict[int, list[int]] = {}
-            for expert in remaining:
-                key = (layer, expert)
-                load = self._futures.get(key)
-                if load is not None or self.cache.peek(key) is not None:
-                    batches.setdefault(0 if merge or load is None else id(load), []).append(expert)
-            if not batches and not self.request_many(layer, remaining):
+            loads = {expert: self._futures.get((layer, expert)) for expert in remaining}
+            started = [
+                expert
+                for expert, load in loads.items()
+                if load is not None or self.cache.peek((layer, expert)) is not None
+            ]
+            if not started and not self.request_many(layer, remaining):
                 raise RuntimeError(f"no free expert slots for layer {layer}")
-            for _, batch in sorted(batches.items(), key=lambda item: item[0] != 0):
+            batch = started
+            if started and not merge:
+                done = {id(load): load is None or load.done() for load in loads.values()}
+                batch = [expert for expert in started if done[id(loads[expert])]]
+                batch = batch or [e for e in started if loads[e] is loads[started[0]]]
+            if batch:
                 yield batch, [self.get(layer, expert).slot for expert in batch]
-            served = {expert for batch in batches.values() for expert in batch}
-            remaining = [expert for expert in remaining if expert not in served]
+                served = set(batch)
+                remaining = [expert for expert in remaining if expert not in served]
 
     def record_route(self, layer: int, experts: Any) -> None:
         self._ensure_open()
@@ -478,8 +484,8 @@ class ExpertStore:
         self._ensure_open()
         layer = self._validate_key(layer, 0)[0]
         if self.prefetch_count and layer + 1 < self.num_layers:
-            for expert in self.lookahead.take(layer + 1, self.prefetch_count):
-                self.request(layer + 1, expert, prefetch=True)
+            guesses = self.lookahead.take(layer + 1, self.prefetch_count)
+            self.request_many(layer + 1, guesses, prefetch=True)
 
     def snapshot(self) -> dict[str, Any]:
         out = asdict(self.stats)
@@ -585,6 +591,7 @@ class PLEStore:
                 [index.segment(self._name(shard, suffix), i) for i, suffix in enumerate(suffixes)]
                 for shard in range(n_shards)
             ],
+            PLE_WORKERS,
         )
         self._slots: OrderedDict[int, int] = OrderedDict()
         self._free: list[int] = []

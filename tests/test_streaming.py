@@ -420,3 +420,27 @@ def test_canceled_ticket_reports_dropped_reads(tmp_path):
         np.testing.assert_array_equal(
             buffer[:2].view(np.uint32).reshape(2, 32, -1), index.read_rows_numpy(name, [3, 1])
         )
+
+
+def test_lookahead_ranks_experts_by_votes_over_a_prompt():
+    lookahead = RouteLookahead(num_layers=2, num_experts=5)
+    logits = mx.array([[[9.0, 8, 0, 0, 0], [0, 8, 9, 0, 0], [0, 9, 0, 7, 0]]])
+    lookahead.propose(1, logits)
+    lookahead.start()
+    assert lookahead.take(1, 2) == [1, 0, 2, 3]
+    lookahead.observe(1, logits + mx.array([0, 0, 0, 0, 20.0]))
+    lookahead.propose(1, mx.zeros((1, 1, 5)))
+    assert lookahead.take(1, 1) == [4]
+
+
+def test_finished_loads_are_served_together(tmp_path):
+    tiny_file(tmp_path)
+    store = expert_store(tmp_path, slots=4, prefetch=4)
+    loads = store.request_many(0, [0, 1, 2], prefetch=True)
+    assert len(set(map(id, loads.values()))) == 3
+    for load in loads.values():
+        load.ticket.result()
+    batches = [experts for experts, _ in store.iter_ready(0, [0, 1, 2, 3])]
+    assert batches == [[0, 1, 2], [3]]
+    store.close()
+    store.index.close()
