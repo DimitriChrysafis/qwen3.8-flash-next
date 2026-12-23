@@ -131,6 +131,12 @@ def _parser() -> argparse.ArgumentParser:
     gen.add_argument("--seed", type=int, default=0)
     gen.add_argument("--chat", action="store_true")
     gen.add_argument(
+        "--draft-tokens",
+        type=_nonnegative_int,
+        default=0,
+        help="guess up to this many tokens from earlier text and check them in one pass",
+    )
+    gen.add_argument(
         "--prompt-state",
         type=Path,
         help="save the prompt's state here, or continue from it if the prompt starts the same",
@@ -185,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.seed,
                 on_token=lambda token: print(decoder([token]), end="", flush=True),
                 state=state,
+                draft_tokens=args.draft_tokens,
             )
             timing.update(started=started, reused=reused)
             print()

@@ -33,6 +33,19 @@ def _unpack(layer, arrays: dict[str, mx.array]) -> None:
         layer.cache = [arrays.get(str(i)) for i in range(len(layer.cache))]
 
 
+def _mark(layer):
+    if isinstance(layer, KVCache):
+        return layer.offset, layer.indexer.raw, layer.indexer.count
+    return list(layer.cache)
+
+
+def _rewind(layer, mark) -> None:
+    if isinstance(layer, KVCache):
+        layer.offset, layer.indexer.raw, layer.indexer.count = mark
+    else:
+        layer.cache = list(mark)
+
+
 def _fingerprint(model) -> str:
     digest = hashlib.sha256(repr(model.args).encode())
     norm = model.model.hyper_connection_mixer.hc_norm.weight.astype(mx.float32)
@@ -56,14 +69,24 @@ class PromptState:
         start = self.reusable(ids)
         if not start:
             self.tokens, self.cache = [], model.make_cache()
-        return self.append(model, mx.array([ids[start:]], dtype=mx.int32), ids[start:])
+        return self.append(model, ids[start:])
 
-    def append(self, model, inputs: mx.array, ids: list[int]) -> mx.array:
+    def append(self, model, ids: list[int], keep: int = 1) -> mx.array:
         tokens, self.tokens = self.tokens, []
-        logits = model(inputs, cache=self.cache, logits_to_keep=1)
+        inputs = mx.array([ids], dtype=mx.int32)
+        logits = model(inputs, cache=self.cache, logits_to_keep=keep)
         tokens.extend(ids)
         self.tokens = tokens
         return logits
+
+    def mark(self) -> tuple[int, list]:
+        return len(self.tokens), [_mark(layer) for layer in self.cache]
+
+    def rewind(self, mark: tuple[int, list]) -> None:
+        count, layers = mark
+        del self.tokens[count:]
+        for layer, saved in zip(self.cache, layers, strict=True):
+            _rewind(layer, saved)
 
     def save(self, path: str | Path, model) -> None:
         if not self.tokens:
