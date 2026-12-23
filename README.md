@@ -26,7 +26,7 @@ Measured on the first 6 of 48 layers with real weights, a 1 GiB expert cache (th
 
 | 6-layer slice, 300-token prompt | before | after |
 | --- | --- | --- |
-| Python decode, median per token | 114 to 167 ms | 64 to 107 ms (1.6 to 1.8x) |
+| Python decode, median per token | 58 to 64 ms | 32 to 34 ms (1.8 to 1.9x) |
 | Python SSD reads per token | 102 MB | 69 MB |
 | C decode, median per token | 571 to 607 ms | 28 to 35 ms |
 | C prompt | 69 to 74 s | 2.1 to 4.1 s |
@@ -37,6 +37,7 @@ What changed in Python:
 - Eviction uses how often an expert was routed to, with 5% decay per token, shared across all layers.
 - The next layer's router runs early on the current state, so its likely experts are already being read.
 - Single tokens go through compiled graphs, and sparse attention updates its index instead of rebuilding it.
+- The graph for the next layer is built while this layer's experts are still being read.
 
 The C port got the same cache and read-ahead, plus integer 4-bit kernels. Its attention layers were wrong on real weights before (key/value heads and rotary tables were mixed up, and contexts over 2048 tokens broke). Its logits now track Python over 200 decode steps (correlation 0.9994).
 
@@ -58,6 +59,12 @@ Cache size matters more than any flag. Simulated on routes recorded from a 420-t
 python -m colibri_runtime.cli --model "$MODEL_DIR" generate --chat --prompt-state notes.state --prompt "$(cat notes.md)"
 ```
 
+### repeated text
+
+`generate --draft-tokens 16` helps when the output repeats earlier text, such as editing a file or quoting a document. When the last 6 tokens appeared before, it guesses that the same text follows and checks up to 16 tokens in one pass. Wrong guesses are undone. It is off by default because checking several tokens at once rounds differently, so a near tie can pick another token.
+
+On the slice, with the output forced to a known text, renaming two variables in a 780-token file took 61 passes instead of 259 and ran 1.7x faster. Continuing C code, where little repeats, ran 1.0 to 1.1x as fast.
+
 ## tests
 
-Python: `pytest` (65 passing, 1 skipped without optional `torch`/`transformers`). C prototype: `make -C c test`.
+Python: `pytest` (80 passing, 1 skipped without optional `torch`/`transformers`). C prototype: `make -C c test`.
