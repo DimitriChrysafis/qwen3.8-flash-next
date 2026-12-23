@@ -466,6 +466,13 @@ class StreamedSparseMoeBlock(nn.Module):
         return experts(x, routes, unique_ids, weights, shared)
 
     def _single(self, x, routes, unique_ids, weights, shared):
+        slots = None
+        if self.store.build_early:
+            slots = self.store.slots_before_read(self.layer_idx, unique_ids)
+        if slots is not None:
+            out = self.store.slab.mix(x, slots, weights, shared)
+            self.store.hold(self.layer_idx, unique_ids, [out])
+            return out
         order = []
         results = []
         for experts, slots in self.store.iter_ready(self.layer_idx, unique_ids, merge=True):
@@ -720,6 +727,7 @@ class DecoderLayer(nn.Module):
             x, hyper, inject, *guess = enter_mlp(h)
         if guess:
             self.mlp.store.lookahead.propose(self.mlp.layer_idx + 1, guess[0])
+        self.mlp.store.settle()
         return (self._compiled_inject if single else _inject)(self.mlp(x), hyper, inject)
 
 
@@ -767,10 +775,17 @@ class Qwen4ExpModel(nn.Module):
         ple_gid = ple_embedding.indices(history, ids.shape[1])
         ple_embedding.store.prefetch_rows(ple_gid)
         h = mx.tile(h, (1, 1, self.hc))
-        for layer, state in zip(self.layers, cache, strict=True):
-            idx_cache = state.indexer if state is not None and hasattr(state, "indexer") else None
-            h = layer(h, self.rope, mask, state, idx_cache, ple_gid)
-        return self.hyper_connection_mixer(h)
+        experts = self.layers[0].mlp.store
+        experts.build_early = True
+        try:
+            for layer, state in zip(self.layers, cache, strict=True):
+                idx_cache = getattr(state, "indexer", None)
+                h = layer(h, self.rope, mask, state, idx_cache, ple_gid)
+            h = self.hyper_connection_mixer(h)
+            experts.settle()
+        finally:
+            experts.build_early = False
+        return h
 
 
 class _IndexerCache(_BaseCache):

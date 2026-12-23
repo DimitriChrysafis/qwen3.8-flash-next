@@ -237,6 +237,8 @@ class ExpertStore:
         self._needed: set[ExpertKey] = set()
         self._busy: set[ExpertKey] = set()
         self._pending: list[mx.array] = []
+        self.build_early = False
+        self._unread: list[tuple[int, list[int]]] = []
         self._max_speculative = min(slots, max(index.workers * 2, self.prefetch_count * num_layers))
 
     def _detect_layout(self) -> int:
@@ -341,10 +343,29 @@ class ExpertStore:
                 self.stats.prefetch_canceled += len(load.slots)
 
     def fence(self) -> None:
+        self.settle()
         if self._pending:
             mx.eval(self._pending)
             self._pending.clear()
         self._busy.clear()
+
+    def slots_before_read(self, layer: int, experts: list[int]) -> list[int] | None:
+        slots = []
+        for expert in experts:
+            key = (layer, expert)
+            load = self._futures.get(key)
+            value = self.cache.peek(key) if load is None else None
+            if load is None and value is None:
+                return None
+            slots.append(value.slot if load is None else load.slots[key])
+        self._unread.append((layer, experts))
+        return slots
+
+    def settle(self) -> None:
+        unread, self._unread = self._unread, []
+        for layer, experts in unread:
+            for expert in experts:
+                self.get(layer, expert)
 
     def hold(self, layer: int, experts: Iterable[int], results: Iterable[mx.array]) -> None:
         keys = [(layer, expert) for expert in experts]
@@ -527,6 +548,7 @@ class ExpertStore:
         if self._closed:
             return
         self._closed = True
+        self._unread.clear()
         self.fence()
         self.slab.pool.close()
         self.stats.prefetch_wasted += len(self._future_prefetch) + len(self._prefetched_ready)

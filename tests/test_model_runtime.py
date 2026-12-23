@@ -93,6 +93,53 @@ def test_lookahead_prefetch_does_not_change_logits(tmp_path, slots):
     np.testing.assert_array_equal(*outputs)
 
 
+class ReadOnDemand:
+    def __init__(self, pool):
+        self.pool, self.fail = pool, False
+
+    def load(self, *request):
+        return ReadOnDemand.Ticket(self, request)
+
+    def close(self):
+        self.pool.close()
+
+    class Ticket:
+        def __init__(self, owner, request):
+            self.owner, self.request = owner, request
+
+        def done(self):
+            return False
+
+        def cancel(self):
+            return False
+
+        def result(self):
+            if self.owner.fail:
+                raise OSError("read failed")
+            self.owner.pool.load(*self.request).result()
+
+
+def test_graph_built_before_a_read_waits_for_it(tmp_path):
+    build_checkpoint(tmp_path)
+    outputs = []
+    for on_demand in (False, True):
+        model, _ = load_model(tmp_path, expert_budget_bytes=EXPERT_BYTES * 9)
+        store = model.expert_store
+        if on_demand:
+            store.slab.pool = ReadOnDemand(store.slab.pool)
+        outputs.append(logits(model, [[token] for token in IDS]))
+        assert not store._unread and not store.build_early
+        if on_demand:
+            store.slab.pool.fail = True
+            with pytest.raises(OSError, match="read failed"):
+                logits(model, [[token] for token in IDS])
+            store.slab.pool.fail = False
+            outputs.append(logits(model, [[token] for token in IDS]))
+        model.close()
+    np.testing.assert_array_equal(outputs[0], outputs[1])
+    np.testing.assert_array_equal(outputs[0], outputs[2])
+
+
 def test_ngram_rows_match_a_scalar_hash(tmp_path):
     build_checkpoint(tmp_path)
     model, _ = load_model(tmp_path, expert_budget_bytes=1 << 20, ple_budget_bytes=1 << 16)
