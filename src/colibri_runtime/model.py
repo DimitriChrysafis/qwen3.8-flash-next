@@ -449,42 +449,28 @@ class StreamedSparseMoeBlock(nn.Module):
         return logits, idx, weights, shared
 
     def __call__(self, x):
-        single = x.size == x.shape[-1]
-        logits, idx, weights, shared = (self._compiled_route if single else self._route)(x)
+        route = self._compiled_route if x.size == x.shape[-1] else self._route
+        logits, idx, weights, shared = route(x)
         mx.async_eval(idx, weights, logits)
         self.store.lookahead.start(shared)
         mx.eval(idx, weights, logits)
         self.store.fence()
         routes = np.asarray(idx).reshape(-1, self.top_k)
-        unique_ids = routes[0].tolist() if single else np.unique(routes).tolist()
+        unique_ids = np.unique(routes).tolist()
         self.store.prepare(self.layer_idx, unique_ids)
         self.store.on_block_enter(self.layer_idx, x)
         self.store.record_route(self.layer_idx, routes)
         self.store.lookahead.observe(self.layer_idx, logits)
         self.store.prefetch_predictions(self.layer_idx, unique_ids)
-        experts = self._single if single else self._batched
-        return experts(x, routes, unique_ids, weights, shared)
-
-    def _single(self, x, routes, unique_ids, weights, shared):
         slots = None
-        if self.store.build_early:
+        if self.store.build_early and len(routes) == 1:
             slots = self.store.slots_before_read(self.layer_idx, unique_ids)
-        if slots is not None:
-            out = self.store.slab.mix(x, slots, weights, shared)
-            self.store.hold(self.layer_idx, unique_ids, [out])
-            return out
-        order = []
-        results = []
-        for experts, slots in self.store.iter_ready(self.layer_idx, unique_ids, merge=True):
-            if len(experts) == self.top_k:
-                out = self.store.slab.mix(x, slots, weights, shared)
-                self.store.hold(self.layer_idx, experts, [out])
-                return out
-            results.append(self.store.slab(x.reshape(1, 1, -1), slots)[:, 0])
-            self.store.hold(self.layer_idx, experts, results[-1:])
-            order.extend(experts)
-        inverse = mx.array([order.index(expert) for expert in unique_ids])
-        return mix_experts(mx.concatenate(results)[inverse], weights, shared)
+        if slots is None:
+            return self._batched(x, routes, unique_ids, weights, shared)
+        slots = np.array(slots)[np.searchsorted(unique_ids, routes[0])]
+        out = self.store.slab.mix(x, slots, weights, shared)
+        self.store.hold(self.layer_idx, unique_ids, [out])
+        return out
 
     def _batched(self, x, routes, unique_ids, weights, shared):
         flat_x = x.reshape(-1, x.shape[-1])

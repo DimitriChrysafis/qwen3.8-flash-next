@@ -107,9 +107,7 @@ class ExpertSlab:
     def __call__(self, x: mx.array, slots: Sequence[int] | np.ndarray) -> mx.array:
         return self._apply(x, *self._ids(slots))
 
-    def mix(
-        self, x: mx.array, slots: Sequence[int], weights: mx.array, shared: mx.array
-    ) -> mx.array:
+    def mix(self, x: mx.array, slots: np.ndarray, weights: mx.array, shared: mx.array) -> mx.array:
         return self._compiled_mix(x, *self._ids(slots), weights, shared)
 
     def _mix(
@@ -463,7 +461,7 @@ class ExpertStore:
         return None
 
     def iter_ready(
-        self, layer: int, experts: Sequence[int], merge: bool = False
+        self, layer: int, experts: Sequence[int]
     ) -> Iterator[tuple[list[int], list[int]]]:
         self._ensure_open()
         remaining = list(experts)
@@ -476,11 +474,9 @@ class ExpertStore:
             ]
             if not started and not self.request_many(layer, remaining):
                 raise RuntimeError(f"no free expert slots for layer {layer}")
-            batch = started
-            if started and not merge:
-                done = {id(load): load is None or load.done() for load in loads.values()}
-                batch = [expert for expert in started if done[id(loads[expert])]]
-                batch = batch or [e for e in started if loads[e] is loads[started[0]]]
+            done = {id(load): load is None or load.done() for load in loads.values()}
+            batch = [expert for expert in started if done[id(loads[expert])]]
+            batch = batch or [e for e in started if loads[e] is loads[started[0]]]
             if batch:
                 yield batch, [self.get(layer, expert).slot for expert in batch]
                 served = set(batch)
