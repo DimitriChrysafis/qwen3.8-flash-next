@@ -4,44 +4,54 @@ Runs the 104 GB 4-bit Qwen3.8-Flash-Next (10 of 512 routed experts per layer, 48
 
 The primary runtime is Python/MLX in `src/colibri_runtime/`. The C11/Accelerate port in `c/` is an experimental prototype. It has not been benchmarked on the full model yet.
 
-## benchmark
+## full-model benchmark (previous runtime)
 
 ![benchmark](images/benchmark.png)
 
-These full-model numbers predate the changes under [performance](#performance) and have not been rerun. M3 Max, 36 GB, 8 GiB expert cache, MLX 0.32.2. Medians of 5 runs per prompt, 4 generated tokens. `scripts/run_benchmarks.py` writes raw local output to gitignored `artifacts/benchmark_results.json`.
+M3 Max, 36 GB, 8 GiB expert cache, MLX 0.32.2. Medians of 5 runs per prompt, 4 generated tokens. `scripts/run_benchmarks.py` writes raw local output to gitignored `artifacts/benchmark_results.json`.
 
 Short prompts (11 tokens) decode at about 15 tok/s. Medium (122 tokens) and long (362 tokens) prompts run at 1.1 to 1.4 tok/s because they need more experts than the cache holds. For the paired 8-prompt bottleneck breakdown, see [moe-prefetch](https://github.com/DimitriChrysafis/moe-prefetch).
 
 One longer run: 64 tokens from a 45-token prompt, 1.33 tok/s, 52.7 GiB read from disk.
 
 ```sh
-python -m colibri_runtime.cli --model "$MODEL_DIR" --expert-budget-gib 8 --ple-budget-gib 1 --mlx-cache-gib 1 --mlx-memory-gib 28 benchmark --prompt "Write a detailed explanation of how sparse mixture-of-experts inference streams experts from SSD on Apple Silicon. Cover routing, cache eviction, asynchronous prefetch, and the memory and latency tradeoffs in at least 200 words." --max-tokens 64 --runs 1
+python -m colibri_runtime.cli --model "$MODEL_DIR" --expert-budget-gib 8 --ple-budget-gib 1 --mlx-cache-gib 1 --mlx-memory-gib 28 --io-workers 6 --expert-prefetch 2 --ple-prefetch 8 benchmark --prompt "Write a detailed explanation of how sparse mixture-of-experts inference streams experts from SSD on Apple Silicon. Cover routing, cache eviction, asynchronous prefetch, and the memory and latency tradeoffs in at least 200 words." --max-tokens 64 --runs 1
 ```
 
 `MODEL_DIR` is the local 4-bit model directory.
 
 ## performance
 
-Measured on the first 6 of 48 layers with real weights, a 1 GiB expert cache (the same share per layer as 8 GiB on the full model), and OS file caching off. The machine was busy with other GPU and CPU work, so trust the ratios more than the times. The Python rows ran old and new in lockstep, one token at a time, three times over 110 tokens.
+These tests used real weights from the first 6 of 48 layers and a 1 GiB expert cache. That gives each layer the same average cache space as 8 GiB on the full model. Other jobs shared the CPU and GPU during the runs.
+
+For Python, both versions processed the same 110 tokens after a 300-token prompt. The order switched every token. With the checkpoint evicted from the OS file cache before the run and caching disabled, median decode time fell from 62–65 ms to 33–34 ms per token. The C timings come from earlier runs without a separate check for cached pages.
 
 | 6-layer slice, 300-token prompt | before | after |
 | --- | --- | --- |
-| Python decode, median per token | 58 to 64 ms | 32 to 34 ms (1.8 to 1.9x) |
-| Python SSD reads per token | 102 MB | 69 MB |
+| Python decode, median per token | 62 to 65 ms | 33 to 34 ms (1.9x) |
+| Python bytes requested per token | 102 MB | 69 MB |
 | C decode, median per token | 571 to 607 ms | 28 to 35 ms |
 | C prompt | 69 to 74 s | 2.1 to 4.1 s |
 
-What changed in Python:
+### Python and MLX
 
-- Experts are read straight into one fixed MLX buffer, and each layer's experts run as one batched matmul.
+- Experts are read straight into one fixed MLX buffer, and decode batches the selected experts into one matmul per projection.
 - Eviction uses how often an expert was routed to, with 5% decay per token, shared across all layers.
 - The next layer's router runs early on the current state, so its likely experts are already being read.
 - Single tokens go through compiled graphs, and sparse attention updates its index instead of rebuilding it.
 - The graph for the next layer is built while this layer's experts are still being read.
+- Prefill groups tokens by expert, batches evictions and computes logits only for the last position during generation.
+- The default is 12 I/O workers and 6 expert predictions per layer. Use `--direct-io` to bypass file caching on macOS.
 
-The C port got the same cache and read-ahead, plus integer 4-bit kernels. Its attention layers were wrong on real weights before (key/value heads and rotary tables were mixed up, and contexts over 2048 tokens broke). Its logits now track Python over 200 decode steps (correlation 0.9994).
+### C and Accelerate
 
-Cache size matters more than any flag. Simulated on routes recorded from a 420-token text, scaled to 48 layers:
+The C runtime keeps experts packed at 4 bits. Decode uses NEON integer dot products, while larger batches unpack weights in chunks for Accelerate's SGEMM. Separate workers read embedding rows while the first layer runs.
+
+Fixes to key/value head grouping, rotary tables and contexts beyond 2,048 tokens brought C and Python logits to a correlation of 0.9994 over 200 decode steps on the slice.
+
+### cache size
+
+These estimates use routes recorded from a 420-token sample and scale the results to 48 layers.
 
 | expert cache | old policy hit rate | new policy hit rate | new SSD reads per token |
 | --- | --- | --- | --- |
@@ -67,4 +77,4 @@ On the slice, with the output forced to a known text, renaming two variables in 
 
 ## tests
 
-Python: `pytest` (80 passing, 1 skipped without optional `torch`/`transformers`). C prototype: `make -C c test`.
+Run `pytest` for Python and `make -C c test` for C. The Python parity test requires the optional `validation` dependencies.
