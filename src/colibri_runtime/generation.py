@@ -7,15 +7,20 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 
 import mlx.core as mx
-import numpy as np
 import psutil
+
+from .draft import TextDraft
+from .prompt_state import PromptState
 
 
 @dataclass(slots=True)
 class GenerationMetrics:
     prompt_tokens: int
+    reused_tokens: int
     generated_tokens: int
     decode_tokens: int
+    drafted_tokens: int
+    accepted_tokens: int
     load_seconds: float
     prefill_seconds: float
     generation_seconds: float
@@ -99,9 +104,13 @@ def generate_tokens(
     eos_token_id: int | Iterable[int] | None = None,
     seed: int = 0,
     on_token: Callable[[int], None] | None = None,
+    state: PromptState | None = None,
+    draft_tokens: int = 0,
 ) -> tuple[list[int], dict[str, float]]:
     if max_tokens < 0:
         raise ValueError("max_tokens must be nonnegative")
+    if draft_tokens < 0:
+        raise ValueError("draft_tokens must be nonnegative")
     mx.random.seed(seed)
     ids = mx.array(input_ids, dtype=mx.int32)
     if ids.ndim == 1:
@@ -110,6 +119,10 @@ def generate_tokens(
         raise ValueError("input_ids must be one- or two-dimensional")
     if ids.shape[1] == 0:
         raise ValueError("input_ids must contain at least one token")
+    if ids.shape[0] != 1:
+        raise ValueError("input_ids must contain one prompt")
+    prompt = ids[0].tolist()
+    state = PromptState() if state is None else state
     eos_ids = (
         frozenset()
         if eos_token_id is None
@@ -117,29 +130,48 @@ def generate_tokens(
         if isinstance(eos_token_id, int)
         else frozenset(eos_token_id)
     )
-    cache = model.make_cache()
+    reused = state.reusable(prompt)
     t0 = time.perf_counter()
-    logits = model(ids, cache=cache)
+    logits = state.read(model, prompt)
     mx.eval(logits)
     prefill_done = time.perf_counter()
     generated: list[int] = []
     first_at: float | None = None
-    for step in range(max_tokens):
-        token = _sample(logits[:, -1].astype(mx.float32), temperature, top_p)
-        mx.eval(token)
+    draft = TextDraft(prompt, draft_tokens) if draft_tokens else None
+    unread: list[int] = []
+    guess: list[int] = []
+    mark = None
+    while len(generated) < max_tokens:
+        picks = _sample(logits[0].astype(mx.float32), temperature, top_p).tolist()
         if first_at is None:
             first_at = time.perf_counter()
-        value = int(np.asarray(token)[0])
-        generated.append(value)
-        if on_token is not None:
-            on_token(value)
-        if eos_ids and value in eos_ids:
+        new: list[int] = []
+        for value, guessed in zip(picks, [*guess, None], strict=True):
+            new.append(value)
+            generated.append(value)
+            if on_token is not None:
+                on_token(value)
+            if value in eos_ids or value != guessed:
+                break
+        if guess:
+            draft.score(len(guess), len(new) - 1)
+        if len(new) <= len(guess):
+            state.rewind(mark)
+            unread += new
+        else:
+            unread = new[-1:]
+        if new[-1] in eos_ids or len(generated) == max_tokens:
             break
-        if step + 1 < max_tokens:
-            logits = model(token[:, None], cache=cache)
-            mx.eval(logits)
+        if draft is not None:
+            draft.extend(new)
+            guess = draft.propose(max_tokens - len(generated) - 1) if len(unread) == 1 else []
+            mark = state.mark() if guess else None
+        logits = state.append(model, unread + guess, len(guess) + 1)
     done = time.perf_counter()
     return generated, {
+        "reused": reused,
+        "drafted": draft.drafted if draft else 0,
+        "accepted": draft.accepted if draft else 0,
         "started": t0,
         "prefill_done": prefill_done,
         "first_token": first_at if first_at is not None else done,
@@ -157,6 +189,7 @@ def metrics(
 ) -> dict[str, object]:
     if prompt_tokens < 0 or generated_tokens < 0:
         raise ValueError("token counts must be nonnegative")
+    reused = int(timing.get("reused", 0))
     prefill = timing["prefill_done"] - timing["started"]
     generation = timing["done"] - timing["first_token"]
     decode_tokens = max(0, generated_tokens - 1)
@@ -167,13 +200,16 @@ def metrics(
     }
     result = GenerationMetrics(
         prompt_tokens=prompt_tokens,
+        reused_tokens=reused,
         generated_tokens=generated_tokens,
         decode_tokens=decode_tokens,
+        drafted_tokens=int(timing.get("drafted", 0)),
+        accepted_tokens=int(timing.get("accepted", 0)),
         load_seconds=load_seconds,
         prefill_seconds=prefill,
         generation_seconds=generation,
         ttft_seconds=timing["first_token"] - timing["started"],
-        prompt_tokens_per_second=prompt_tokens / prefill if prefill else 0.0,
+        prompt_tokens_per_second=(prompt_tokens - reused) / prefill if prefill else 0.0,
         generation_tokens_per_second=decode_tokens / generation if generation else 0.0,
         rss_bytes=process.memory_info().rss,
         average_rss_bytes=memory["average_rss_bytes"],

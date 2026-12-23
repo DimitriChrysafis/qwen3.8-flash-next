@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import heapq
 import threading
-from collections.abc import Hashable
+from collections.abc import Container, Hashable
 from dataclasses import asdict, dataclass
 from time import monotonic
 from typing import Any
@@ -32,6 +32,7 @@ class _Entry:
     touched: float
     seq: int = 0
     version: int = 0
+    score: float = 0.0
 
 
 class ExpertCache:
@@ -48,8 +49,8 @@ class ExpertCache:
             raise ValueError("max_items must be positive")
         if max_bytes is not None and max_bytes < 1:
             raise ValueError("max_bytes must be positive")
-        if policy not in {"lru", "lfu", "adaptive"}:
-            raise ValueError("policy must be lru, lfu, or adaptive")
+        if policy not in {"lru", "lfu", "adaptive", "decay"}:
+            raise ValueError("policy must be lru, lfu, adaptive, or decay")
         if partitions is not None and partitions < 1:
             raise ValueError("partitions must be positive")
         self.max_items = max_items
@@ -57,7 +58,9 @@ class ExpertCache:
         self.policy = policy
         self.partitions = partitions
         self._fair_bytes = (
-            max_bytes / partitions if (partitions is not None and max_bytes is not None) else None
+            max_bytes / partitions
+            if partitions is not None and max_bytes is not None and policy != "decay"
+            else None
         )
         self._items: dict[Hashable, _Entry] = {}
         self._partition_usage: dict[Hashable, int] = {}
@@ -76,6 +79,8 @@ class ExpertCache:
             return len(self._items)
 
     def _score(self, entry: _Entry) -> float:
+        if self.policy == "decay":
+            return entry.score
         if self.policy == "lru":
             return 0.0
         if self.policy == "lfu":
@@ -155,6 +160,10 @@ class ExpertCache:
                 if count_miss:
                     self.stats.misses += 1
                 return None
+            if self.policy == "decay":
+                entry.frequency += 1
+                self.stats.hits += 1
+                return entry.value
             self._seq += 1
             entry.frequency += 1
             entry.touched = monotonic()
@@ -165,6 +174,19 @@ class ExpertCache:
                 self._push_heaps(key, entry)
                 self._compact_if_bloated()
             return entry.value
+
+    def rescore(self, key: Hashable, score: float) -> bool:
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is None:
+                return False
+            self._seq += 1
+            entry.score = score
+            entry.version = self._seq
+            if not entry.pinned:
+                self._push_heaps(key, entry)
+                self._compact_if_bloated()
+            return True
 
     def peek(self, key: Hashable) -> Any | None:
         with self._lock:
@@ -191,9 +213,7 @@ class ExpertCache:
             pinned_bytes_other = (self.stats.bytes - self._unpinned_bytes) - (
                 old.nbytes if (old is not None and old.pinned) else 0
             )
-            pinned_count_other = self._pinned_count - (
-                1 if (old is not None and old.pinned) else 0
-            )
+            pinned_count_other = self._pinned_count - (1 if (old is not None and old.pinned) else 0)
             if (self.max_bytes is not None and pinned_bytes_other + size > self.max_bytes) or (
                 self.max_items is not None and pinned_count_other + 1 > self.max_items
             ):
@@ -344,6 +364,23 @@ class ExpertCache:
             if top is not None:
                 return top[3]
         return None
+
+    def evict(self, count: int, keep: Container[Hashable] = ()) -> list[tuple[Hashable, Any]]:
+        with self._lock:
+            held = []
+            evicted = []
+            while len(evicted) < count and (victim := self._victim()) is not None:
+                if victim in keep:
+                    self.pin(victim)
+                    held.append(victim)
+                    continue
+                entry = self._items.pop(victim)
+                self._remove_entry_accounting(victim, entry)
+                self.stats.evictions += 1
+                evicted.append((victim, entry.value))
+            for key in held:
+                self.unpin(key)
+            return evicted
 
     def _evict_if_needed(self) -> None:
         while self._over():

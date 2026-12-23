@@ -8,6 +8,7 @@
 #define CACHE_POLICY_LRU 0
 #define CACHE_POLICY_LFU 1
 #define CACHE_POLICY_ADAPTIVE 2
+#define CACHE_POLICY_SCORE 3 // lowest cache_rescore value goes first
 
 typedef struct cache_entry cache_entry;
 typedef struct cache_heap cache_heap;
@@ -34,6 +35,7 @@ struct cache_entry {
     int hot;
     uint64_t freq;
     uint64_t touched;
+    double score;
     size_t g_idx;
     size_t p_idx;
     int in_heap;
@@ -68,6 +70,7 @@ int cache_put(cache_t *c, uint64_t key, void *value, uint64_t nbytes, int pin,
 int cache_pin(cache_t *c, uint64_t key);
 int cache_unpin(cache_t *c, uint64_t key);
 int cache_mark_hot(cache_t *c, uint64_t key, int hot);
+int cache_rescore(cache_t *c, uint64_t key, double score);
 
 typedef struct {
     uint64_t hits, misses, evictions, rejected, pinned;

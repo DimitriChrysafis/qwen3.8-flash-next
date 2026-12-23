@@ -11,7 +11,7 @@ from safetensors.numpy import save_file
 
 import colibri_runtime.storage as storage
 from colibri_runtime.storage import SafeTensorIndex
-from colibri_runtime.streaming import ExpertStore, PLEStore
+from colibri_runtime.streaming import ExpertStore, PLEStore, RouteLookahead
 
 
 def qstack(array, group_size=32, bits=4):
@@ -201,7 +201,14 @@ def test_route_frequency_counts_token_assignments(tmp_path):
     tiny_file(tmp_path)
     index = SafeTensorIndex(tmp_path)
     store = ExpertStore(
-        index, budget_bytes=4096, num_layers=1, num_experts=4, group_size=32, bits=4, prefetch=0
+        index,
+        budget_bytes=4096,
+        num_layers=1,
+        num_experts=4,
+        group_size=32,
+        bits=4,
+        policy="adaptive",
+        prefetch=0,
     )
     store.cache.put((0, 1), object(), 1)
     store.record_route(0, [1, 1, 1, 1, 2])
@@ -291,3 +298,149 @@ def test_ple_keeps_cached_row_evicted_by_same_request(tmp_path):
             np.testing.assert_array_equal(out[1], first[0])
             assert store.snapshot()["loaded_bytes"] == 2 * row_bytes
             assert store.snapshot()["cache"]["bytes"] <= row_bytes
+
+
+def expert_store(path, slots, **kwargs):
+    index = SafeTensorIndex(path, workers=3)
+    one_bytes = sum(
+        index.tensors[f"model.layers.0.mlp.switch_mlp.{p}_proj.{suffix}"].row_bytes
+        for p in ("gate", "up", "down")
+        for suffix in ("weight", "scales", "biases")
+    )
+    return ExpertStore(
+        index, one_bytes * slots, num_layers=1, num_experts=4, group_size=32, bits=4, **kwargs
+    )
+
+
+def test_failed_expert_read_returns_its_slots(tmp_path):
+    tiny_file(tmp_path)
+    store = expert_store(tmp_path, slots=2, prefetch=0)
+    file = tmp_path / "model.safetensors"
+    data = file.read_bytes()
+    with open(file, "r+b") as handle:
+        handle.truncate(16)
+    with pytest.raises(OSError):
+        store.get(0, 1)
+    file.write_bytes(data)
+    assert store.snapshot()["inflight"] == 0
+    assert store.get(0, 1).slot != store.get(0, 2).slot
+    store.close()
+    store.index.close()
+
+
+def test_eviction_skips_experts_the_layer_still_needs(tmp_path):
+    tiny_file(tmp_path)
+    store = expert_store(tmp_path, slots=2, prefetch=0)
+    store.get(0, 0)
+    store.get(0, 1)
+    store.prepare(0, [0, 2, 3])
+    assert store.cache.peek((0, 0)) is not None
+    assert store.cache.peek((0, 1)) is None
+    assert list(store.request_many(0, [3])) == []
+    store.close()
+    store.index.close()
+
+
+def test_row_pool_rejects_out_of_range_slots(tmp_path):
+    tiny_file(tmp_path)
+    store = expert_store(tmp_path, slots=2)
+    for rows, slots in (([4], [0]), ([0], [2])):
+        with pytest.raises(IndexError):
+            store.slab.pool.load(0, rows, slots)
+    store.close()
+    with pytest.raises(RuntimeError):
+        store.slab.pool.load(0, [0], [0])
+    store.index.close()
+
+
+def test_decay_policy_evicts_the_stalest_expert(tmp_path):
+    tiny_file(tmp_path)
+    store = expert_store(tmp_path, slots=2, prefetch=0)
+
+    def route(expert, tokens):
+        store.prepare(0, [expert])
+        store.get(0, expert)
+        store.record_route(0, [[expert]] * tokens)
+        store._needed.clear()
+
+    route(0, 5)
+    route(1, 60)
+    route(2, 1)
+    assert store.cache.peek((0, 0)) is None
+    assert store.cache.peek((0, 1)) is not None
+    route(3, 60)
+    assert store.cache.peek((0, 2)) is None
+    assert store.cache.peek((0, 1)) is not None
+    store.close()
+    store.index.close()
+
+
+def test_decay_scores_do_not_depend_on_batching(tmp_path):
+    tiny_file(tmp_path)
+    routes = np.array([[0, 1], [1, 2], [0, 2], [2, 3]])
+    heats = []
+    for chunks in ([routes], [row[None] for row in routes]):
+        store = expert_store(tmp_path, slots=4, prefetch=0)
+        for chunk in chunks:
+            store.record_route(0, chunk)
+        heats.append(store._heat.copy())
+        store.close()
+        store.index.close()
+    np.testing.assert_allclose(*heats)
+
+
+def test_lookahead_learns_a_constant_offset():
+    rng = np.random.default_rng(0)
+    offset = rng.normal(size=32) * 4
+    lookahead = RouteLookahead(num_layers=2, num_experts=32)
+    for step in range(20):
+        raw = rng.normal(size=32)
+        lookahead.propose(1, mx.array(raw))
+        lookahead.start()
+        picks = lookahead.take(1, 4)
+        if step:
+            assert picks == np.argsort(-(raw + offset))[:4].tolist()
+        lookahead.observe(1, mx.array(raw + offset + 7))
+    assert lookahead.take(1, 4) == []
+
+
+def test_canceled_ticket_reports_dropped_reads(tmp_path):
+    tiny_file(tmp_path)
+    with SafeTensorIndex(tmp_path, workers=1) as index:
+        name = "model.layers.0.mlp.switch_mlp.gate_proj.weight"
+        buffer = np.zeros((4, index.tensors[name].row_bytes), dtype=np.uint8)
+        pool = index.open_pool([buffer], [[index.segment(name, 0)] * 64])
+        tickets = [pool.load(0, [3, 1], [0, 1], True) for _ in range(50)]
+        canceled = tickets[-1].cancel()
+        if canceled:
+            with pytest.raises(OSError):
+                tickets[-1].result()
+        tickets[0].result()
+        assert not tickets[0].cancel()
+        np.testing.assert_array_equal(
+            buffer[:2].view(np.uint32).reshape(2, 32, -1), index.read_rows_numpy(name, [3, 1])
+        )
+
+
+def test_lookahead_ranks_experts_by_votes_over_a_prompt():
+    lookahead = RouteLookahead(num_layers=2, num_experts=5)
+    logits = mx.array([[[9.0, 8, 0, 0, 0], [0, 8, 9, 0, 0], [0, 9, 0, 7, 0]]])
+    lookahead.propose(1, logits)
+    lookahead.start()
+    assert lookahead.take(1, 2) == [1, 0, 2, 3]
+    lookahead.observe(1, logits + mx.array([0, 0, 0, 0, 20.0]))
+    lookahead.propose(1, mx.zeros((1, 1, 5)))
+    assert lookahead.take(1, 1) == [4]
+
+
+def test_finished_loads_are_served_together(tmp_path):
+    tiny_file(tmp_path)
+    store = expert_store(tmp_path, slots=4, prefetch=4)
+    loads = store.request_many(0, [0, 1, 2], prefetch=True)
+    assert len(set(map(id, loads.values()))) == 3
+    for load in loads.values():
+        load.ticket.result()
+    batches = [experts for experts, _ in store.iter_ready(0, [0, 1, 2, 3])]
+    assert batches == [[0, 1, 2], [3]]
+    store.close()
+    store.index.close()

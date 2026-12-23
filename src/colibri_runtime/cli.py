@@ -3,13 +3,16 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import time
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
 
 from .generation import MemorySampler, generate_tokens, metrics
 from .load import load
+from .prompt_state import PromptState
 
 
 def _positive_float(value: str) -> float:
@@ -78,6 +81,33 @@ def _delta(after: dict[str, dict], before: dict[str, dict]) -> dict[str, dict]:
     return out
 
 
+def _encode(tokenizer: Any, prompt: str, chat: bool) -> list[int]:
+    if not chat:
+        return tokenizer.encode(prompt)
+    return tokenizer.apply_chat_template(
+        [{"role": "user", "content": prompt}],
+        tokenize=True,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+
+
+def _resume(path: Path, model: Any, ids: list[int], longer: list[int]) -> tuple[PromptState, int]:
+    """Load the state of a saved prompt, or read and save this one.
+
+    The saved part stops where a longer version of the prompt would differ.
+    """
+    state = PromptState.load(path, model) if path.exists() else PromptState()
+    reused = state.reusable(ids)
+    if not reused:
+        shared = len(os.path.commonprefix([ids[:-1], longer]))
+        state = PromptState()
+        if shared:
+            state.read(model, ids[:shared])
+            state.save(path, model)
+    return state, reused
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="colibri-qwen")
     parser.add_argument("--model", required=True)
@@ -85,9 +115,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--ple-budget-gib", type=_positive_float, default=1.0)
     parser.add_argument("--mlx-cache-gib", type=_positive_float, default=1.0)
     parser.add_argument("--mlx-memory-gib", type=_positive_float, default=28.0)
-    parser.add_argument("--cache-policy", choices=["lru", "lfu", "adaptive"], default="adaptive")
-    parser.add_argument("--io-workers", type=_positive_int, default=6)
-    parser.add_argument("--expert-prefetch", type=_nonnegative_int, default=2)
+    parser.add_argument(
+        "--cache-policy", choices=["lru", "lfu", "adaptive", "decay"], default="decay"
+    )
+    parser.add_argument("--io-workers", type=_positive_int, default=12)
+    parser.add_argument("--direct-io", action="store_true")
+    parser.add_argument("--expert-prefetch", type=_nonnegative_int, default=6)
     parser.add_argument("--ple-prefetch", type=_nonnegative_int, default=8)
     sub = parser.add_subparsers(dest="command", required=True)
     gen = sub.add_parser("generate")
@@ -97,6 +130,17 @@ def _parser() -> argparse.ArgumentParser:
     gen.add_argument("--top-p", type=_probability, default=1.0)
     gen.add_argument("--seed", type=int, default=0)
     gen.add_argument("--chat", action="store_true")
+    gen.add_argument(
+        "--draft-tokens",
+        type=_nonnegative_int,
+        default=0,
+        help="guess up to this many tokens from earlier text and check them in one pass",
+    )
+    gen.add_argument(
+        "--prompt-state",
+        type=Path,
+        help="save the prompt's state here, or continue from it if the prompt starts the same",
+    )
     bench = sub.add_parser("benchmark")
     bench.add_argument("--prompt", required=True)
     bench.add_argument("--max-tokens", type=_nonnegative_int, default=32)
@@ -119,26 +163,24 @@ def main(argv: list[str] | None = None) -> int:
             ple_budget_bytes=_bytes_gib(args.ple_budget_gib),
             cache_policy=args.cache_policy,
             io_workers=args.io_workers,
+            direct_io=args.direct_io,
             prefetch_experts=args.expert_prefetch,
             prefetch_ple=args.ple_prefetch,
         )
         loaded = time.perf_counter() - t0
         load_memory = sampler.snapshot()
-        ids = (
-            tokenizer.apply_chat_template(
-                [{"role": "user", "content": args.prompt}],
-                tokenize=True,
-                add_generation_prompt=True,
-                enable_thinking=False,
-            )
-            if args.command == "generate" and args.chat
-            else tokenizer.encode(args.prompt)
-        )
+        chat = args.command == "generate" and args.chat
+        ids = _encode(tokenizer, args.prompt, chat)
         eos = model.args.text.eos_token_id
         if args.command == "generate":
             sampler.reset()
             counters_before = _counters(model)
             decoder = tokenizer.decode
+            started = time.perf_counter()
+            state, reused = None, 0
+            if args.prompt_state is not None:
+                longer = _encode(tokenizer, f"{args.prompt}\n\nx", chat)
+                state, reused = _resume(args.prompt_state, model, ids, longer)
             generated, timing = generate_tokens(
                 model,
                 ids,
@@ -148,7 +190,10 @@ def main(argv: list[str] | None = None) -> int:
                 eos,
                 args.seed,
                 on_token=lambda token: print(decoder([token]), end="", flush=True),
+                state=state,
+                draft_tokens=args.draft_tokens,
             )
+            timing.update(started=started, reused=reused)
             print()
             report = metrics(model, len(ids), len(generated), timing, loaded, sampler.snapshot())
             report["run_counters"] = _delta(_counters(model), counters_before)

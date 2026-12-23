@@ -46,8 +46,8 @@ static void usage(const char *prog) {
             "  --runs N             benchmark runs (default 1)\n"
             "  --expert-budget-gib  expert cache budget (default 8)\n"
             "  --ple-budget-gib     ple cache budget (default 1)\n"
-            "  --io-workers N       disk read threads (default 6)\n"
-            "  --expert-prefetch N  experts to prefetch (default 2)\n"
+            "  --io-workers N       disk read threads (default 12)\n"
+            "  --expert-prefetch N  experts to read ahead per token (default 6)\n"
             "  --ple-prefetch N     ple rows to prefetch (default 8)\n",
             prog);
 }
@@ -59,10 +59,10 @@ static int parse_cli(int argc, char **argv, cli_opts *o) {
     o->temperature = 0.0;
     o->top_p = 1.0;
     o->runs = 1;
-    o->io_workers = 6;
+    o->io_workers = 12;
     o->expert_budget_gib = 8.0;
     o->ple_budget_gib = 1.0;
-    o->expert_prefetch = 2;
+    o->expert_prefetch = 6;
     o->ple_prefetch = 8;
     static const struct option longopts[] = {
         {"model", required_argument, NULL, 'm'},
@@ -268,6 +268,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "model_load failed: %s\n", err.msg);
         return 1;
     }
+    model_set_prefetch(m, o.expert_prefetch);
     double load_seconds = now_s() - t0;
     int64_t vocab = model_vocab(m);
     int64_t eos = model_eos(m);
@@ -317,7 +318,7 @@ int main(int argc, char **argv) {
     }
     free(rendered);
 
-    float *logits = xmalloc((size_t)n_ids * vocab * sizeof(float));
+    float *logits = xmalloc((size_t)vocab * sizeof(float));
     uint64_t rng = o.seed;
     double prefill_seconds = 0, gen_seconds = 0;
     int gen_tokens = 0;
@@ -327,7 +328,7 @@ int main(int argc, char **argv) {
     for (int r = 0; r < runs; r++) {
         model_reset_caches(m);
         double t1 = now_s();
-        if (model_forward(m, ids, (size_t)n_ids, 0, logits, &err) != 0) {
+        if (model_forward(m, ids, (size_t)n_ids, 0, 1, logits, &err) != 0) {
             fprintf(stderr, "prefill failed: %s\n", err.msg);
             return 1;
         }
@@ -338,7 +339,7 @@ int main(int argc, char **argv) {
         for (int step = 0; step < o.max_tokens; step++) {
             int64_t token;
             if (step == 0) {
-                token = sample_token(logits + (int64_t)(n_ids - 1) * vocab, vocab,
+                token = sample_token(logits, vocab,
                                      o.temperature, o.top_p, &rng);
             } else {
                 token = sample_token(dlogits, vocab, o.temperature, o.top_p, &rng);
@@ -347,7 +348,7 @@ int main(int argc, char **argv) {
             gen_tokens++;
             if (token == eos || token == chat_stop) break;
             if (step + 1 < o.max_tokens) {
-                if (model_forward(m, &token, 1, 1, dlogits, &err) != 0) {
+                if (model_forward(m, &token, 1, 1, 1, dlogits, &err) != 0) {
                     fprintf(stderr, "decode failed: %s\n", err.msg);
                     return 1;
                 }

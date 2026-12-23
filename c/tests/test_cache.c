@@ -173,6 +173,25 @@ static void test_partition_churn(void) {
     cache_destroy(&c);
 }
 
+static void test_score_policy(void) {
+    cache_t c;
+    cache_init(&c, 300, CACHE_POLICY_SCORE, 0);
+    int v[4];
+    for (int i = 0; i < 3; i++) {
+        cache_put(&c, (uint64_t)i, &v[i], 100, 0, 0);
+        cache_rescore(&c, (uint64_t)i, i == 1 ? -5.0 : i);
+    }
+    CHECK(cache_get(&c, 1) == &v[1]);
+    cache_put(&c, 3, &v[3], 100, 0, 0);
+    CHECK(cache_peek(&c, 1) == NULL);
+    cache_rescore(&c, 3, 9.0);
+    cache_rescore(&c, 0, 7.0);
+    cache_put(&c, 1, &v[1], 100, 0, 0);
+    CHECK(cache_peek(&c, 2) == NULL && cache_peek(&c, 0) == &v[0]);
+    CHECK(!cache_rescore(&c, 2, 1.0));
+    cache_destroy(&c);
+}
+
 static void test_oversized(void) {
     cache_t c;
     cache_init(&c, 100, CACHE_POLICY_LRU, 0);
@@ -270,6 +289,7 @@ int main(void) {
     RUN_TEST(test_rejected_insert_preserves_evictable_entries);
     RUN_TEST(test_rejected_replacement_keeps_pinned_value);
     RUN_TEST(test_partition_churn);
+    RUN_TEST(test_score_policy);
     RUN_TEST(test_oversized);
     RUN_TEST(test_table_stress);
     RUN_TEST(test_table_evict_delete);

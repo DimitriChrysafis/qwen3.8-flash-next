@@ -65,17 +65,32 @@ void gemm_fp32(int M, int N, int K, const float *A, const float *W, float *C);
 void gemm_bf16(int M, int N, int K, const float *A, const uint16_t *W,
                float *C);
 
-// C[M,N] = A[M,K] @ W^T[N,K] with 4-bit group-quantized weights
+// C[M,N] = A[M,K] @ W^T[N,K] with 4-bit group-quantized weights.
+// group_size must be a multiple of 32. splits large jobs across threads.
 void gemm_q4(int M, int N, int K, const float *A, const uint32_t *W,
              const float *scales, const float *biases, int group_size,
              float *C);
+
+// same on the calling thread only, with fp32 or bf16 scales and biases
+void gemm_q4_serial(int M, int N, int K, const float *A, const uint32_t *W,
+                    const void *scales, const void *biases, int bf16,
+                    int group_size, float *C);
 
 // ---- conv ----
 
 // depthwise conv1d, groups = channels, kernel k, dilation d.
 // x: [seq, ch]; w: [ch, k] bf16 (one weight per channel per tap);
-// out: [seq, ch]; output[t] = sum_{i=0}^{k-1} w[c][i] * x[t - (k-1-i)*d]
+// out: [seq - first, ch]; output[t - first] = sum_{i=0}^{k-1} w[c][i] * x[t - (k-1-i)*d]
 void kernel_conv1d_depthwise(const float *x, size_t seq, size_t ch,
-                             const uint16_t *w, size_t k, size_t d, float *y);
+                             const uint16_t *w, size_t k, size_t d,
+                             size_t first, float *y);
+
+// ---- recurrence ----
+
+// one gated delta rule step on state [rows, cols]:
+// state = decay * state + beta * (v - decay * state @ k) k^T; y = state @ q
+void kernel_delta_step(float *state, const float *q, const float *k,
+                       const float *v, float decay, float beta, size_t rows,
+                       size_t cols, float *y);
 
 #endif

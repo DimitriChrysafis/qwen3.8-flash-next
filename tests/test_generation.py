@@ -8,7 +8,7 @@ class FixedModel:
     def make_cache(self):
         return []
 
-    def __call__(self, ids, cache=None):
+    def __call__(self, ids, cache=None, logits_to_keep=0):
         return mx.zeros((ids.shape[0], ids.shape[1], 4)) + mx.array([0.0, 0.0, 1.0, 0.0])
 
 

@@ -1,5 +1,8 @@
 #include "model.h"
 
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -12,6 +15,10 @@
 
 // ---------------------------------------------------------------------------
 // config
+
+#define READ_AHEAD_MAX 32
+#define LOOKAHEAD_RATE 0.1
+#define LOOKAHEAD_ROWS 64
 
 typedef struct {
     int hidden_size, num_layers, num_attn_heads, num_kv_heads, head_dim;
@@ -314,6 +321,13 @@ static int mw_load_i64(int64_t **out, size_t *n, st_index *ix, const char *name,
 // ---------------------------------------------------------------------------
 // model
 
+// an expert stays packed: gate, up and down, each as q4 words, scales, biases
+typedef struct {
+    st_tensor *parts[9];
+    size_t offset[10];
+    int bf16;
+} expert_layout;
+
 typedef struct {
     mweight *w;
     int is_full;
@@ -336,12 +350,30 @@ typedef struct {
     mweight *ple_key, *ple_val, *ple_conv1d;
     const float *ple_norm_key, *ple_norm_query, *ple_norm_conv;
     // caches
-    float *k_cache, *v_cache, *idx_keys;
-    int kv_len, idx_len;
+    float *k_cache, *v_cache, *idx_keys, *idx_blocks;
+    int kv_len, kv_cap;
     float *conv_state, *rec_state, *ple_state;
+    expert_layout experts;
     int64_t prev_ctx[2];
     int has_prev;
 } qlayer;
+
+// an expert being read, nine parts into one block
+typedef struct {
+    uint64_t key;
+    int64_t row;
+    uint8_t *block;
+    io_job jobs[9];
+} expert_read;
+
+static int expert_read_wait(expert_read *r) {
+    int status = 0;
+    for (int j = 0; j < 9; j++) {
+        int rc = io_job_wait(&r->jobs[j]);
+        if (rc) status = rc;
+    }
+    return status;
+}
 
 struct qmodel {
     qcfg cfg;
@@ -355,6 +387,14 @@ struct qmodel {
     qlayer layers[QMODEL_MAX_LAYERS];
     int n_layers;
     cache_t expert_cache, ple_cache;
+    double *expert_heat; // [layers, experts] log2 of decayed route counts
+    double *route_clock; // [layers] log2 weight of the newest token
+    expert_read *reads[READ_AHEAD_MAX]; // started before their layer asked
+    int n_reads, prefetch;
+    float *guess;      // centered router logits predicted for guess_layer
+    float *guess_bias; // [layers, experts] mean error of past predictions
+    int64_t *guess_seen;
+    int guess_layer;
     uint64_t expert_budget, ple_budget;
     int64_t ple_rows_per_shard;
     qstats stats;
@@ -365,6 +405,7 @@ static void qlayer_free(qlayer *l) {
     free(l->k_cache);
     free(l->v_cache);
     free(l->idx_keys);
+    free(l->idx_blocks);
     free(l->conv_state);
     free(l->rec_state);
     free(l->ple_state);
@@ -385,6 +426,16 @@ void model_free(qmodel *m) {
         free(m->mw.items[i]);
     }
     free(m->mw.items);
+    for (int i = 0; i < m->n_reads; i++) {
+        expert_read_wait(m->reads[i]);
+        free(m->reads[i]->block);
+        free(m->reads[i]);
+    }
+    free(m->guess);
+    free(m->guess_bias);
+    free(m->guess_seen);
+    free(m->expert_heat);
+    free(m->route_clock);
     cache_destroy(&m->expert_cache);
     cache_destroy(&m->ple_cache);
     st_index_close(&m->ix);
@@ -395,7 +446,6 @@ void model_reset_caches(qmodel *m) {
     for (int i = 0; i < m->n_layers; i++) {
         qlayer *l = &m->layers[i];
         l->kv_len = 0;
-        l->idx_len = 0;
         l->has_prev = 0;
         l->prev_ctx[0] = m->cfg.eos_token_id;
         l->prev_ctx[1] = m->cfg.eos_token_id;
@@ -405,10 +455,15 @@ void model_reset_caches(qmodel *m) {
     }
 }
 
+void model_set_prefetch(qmodel *m, int experts) { m->prefetch = experts; }
+
 int64_t model_vocab(const qmodel *m) { return m->cfg.vocab_size; }
 int64_t model_eos(const qmodel *m) { return m->cfg.eos_token_id; }
 const qstats *model_stats(const qmodel *m) { return &m->stats; }
 void model_set_tokenizer(qmodel *m, tokenizer *tok) { m->tok = tok; }
+
+#define EXPERT_BATCH 32
+#define ROUTE_DECAY_BITS 0.0740005814437767
 
 // ---------------------------------------------------------------------------
 // expert + ple stores
@@ -533,192 +588,239 @@ fail:
     return -1;
 }
 
-// load a set of experts for one layer into the cache. all raw row reads are
-// submitted to the io pool up front so the device sees a deep queue, then
-// each expert is dequantized as its reads complete.
-static int experts_load(qmodel *m, int layer, const int64_t *ids, size_t n,
-                        err_t *err) {
-    char gname[256], uname[256], dname[256];
-    snprintf(gname, sizeof(gname),
-             "model.layers.%d.mlp.switch_mlp.gate_proj.weight", layer);
-    snprintf(uname, sizeof(uname),
-             "model.layers.%d.mlp.switch_mlp.up_proj.weight", layer);
-    snprintf(dname, sizeof(dname),
-             "model.layers.%d.mlp.switch_mlp.down_proj.weight", layer);
-    st_tensor *tg = st_find(&m->ix, gname);
-    st_tensor *tu = st_find(&m->ix, uname);
-    st_tensor *td = st_find(&m->ix, dname);
-    if (!tg || !tu || !td) {
-        err_set(err, "missing expert tensors for layer %d", layer);
-        return -1;
-    }
-    // expert blocks are [n_experts, moe_inter, hidden/8] (down:
-    // [n_experts, hidden, moe_inter/8]); one row dequantizes to a
-    // [moe_inter, hidden] matrix
-    int64_t cols = tg->shape[2] * 8;
-    int64_t moe_inter = tg->shape[1];
-    int64_t dcols = td->shape[2] * 8;
-    int64_t dmoe_inter = td->shape[1];
-    size_t qrow_g = (size_t)(tg->nbytes / (uint64_t)tg->shape[0]);
-    size_t qrow_d = (size_t)(td->nbytes / (uint64_t)td->shape[0]);
-    st_tensor *sg = st_find(&m->ix, gname), *bg = NULL;
-    st_tensor *su = st_find(&m->ix, uname), *bu = NULL;
-    st_tensor *sd = st_find(&m->ix, dname), *bd = NULL;
-    {
-        char buf[256];
-        snprintf(buf, sizeof(buf), "%s", gname);
-        side_name(buf, sizeof(buf), gname, "scales");
-        sg = st_find(&m->ix, buf);
-        side_name(buf, sizeof(buf), gname, "biases");
-        bg = st_find(&m->ix, buf);
-        side_name(buf, sizeof(buf), uname, "scales");
-        su = st_find(&m->ix, buf);
-        side_name(buf, sizeof(buf), uname, "biases");
-        bu = st_find(&m->ix, buf);
-        side_name(buf, sizeof(buf), dname, "scales");
-        sd = st_find(&m->ix, buf);
-        side_name(buf, sizeof(buf), dname, "biases");
-        bd = st_find(&m->ix, buf);
-    }
-    if (!sg || !su || !sd || !bg || !bu || !bd) {
-        err_set(err, "missing expert scales/biases for layer %d", layer);
-        return -1;
-    }
-    size_t srow_g = (size_t)(sg->nbytes / (uint64_t)sg->shape[0]);
-    size_t srow_d = (size_t)(sd->nbytes / (uint64_t)sd->shape[0]);
+typedef struct {
+    uint8_t *block;
+    expert_read *read; // still filling the block, or NULL when cached
+    int first, count; // span in the token list
+    int status;
+    double ready;
+} expert_task;
 
-    // collect the experts that are not cached
-    int64_t *pending = xmalloc((size_t)n * sizeof(int64_t));
-    size_t npending = 0;
-    for (size_t i = 0; i < n; i++) {
-        uint64_t key = ((uint64_t)(uint32_t)layer << 32) | (uint32_t)ids[i];
-        if (cache_peek(&m->expert_cache, key)) continue;
-        pending[npending++] = ids[i];
-    }
-    if (!npending) {
-        free(pending);
-        return 0;
-    }
+typedef struct {
+    const expert_layout *layout;
+    expert_task *tasks;
+    const int *tokens;
+    const float *x;
+    float *out; // [listed tokens from first, d]
+    int first, d, inter, group_size;
+} expert_batch;
 
-    // per-expert raw block: gate q/s/b, up q/s/b, down q/s/b
-    size_t off[9];
-    off[0] = 0;               // gate q
-    off[1] = off[0] + qrow_g; // gate s
-    off[2] = off[1] + srow_g; // gate b
-    off[3] = off[2] + srow_g; // up q
-    off[4] = off[3] + qrow_g; // up s
-    off[5] = off[4] + srow_g; // up b
-    off[6] = off[5] + srow_g; // down q
-    off[7] = off[6] + qrow_d; // down s
-    off[8] = off[7] + srow_d; // down b
-    size_t blk = off[8] + srow_d;
-    io_job *jobs = xcalloc(npending * 9, sizeof(io_job));
-    uint8_t *raw = xmalloc(npending * blk);
-    int64_t *row_of = xmalloc(npending * sizeof(int64_t));
-    for (size_t i = 0; i < npending; i++) {
-        row_of[i] = pending[i];
-        uint8_t *b = raw + i * blk;
-        st_tensor *targs[9] = {tg, sg, bg, tu, su, bu, td, sd, bd};
-        for (int j = 0; j < 9; j++) {
-            if (st_read_rows_async(&m->ix, targs[j], &row_of[i], 1, b + off[j],
-                                   &jobs[i * 9 + j]) != 0) {
-                err_set(err, "expert row submit failed for layer %d", layer);
-                goto fail;
-            }
+static int expert_layout_init(qmodel *m, int layer, expert_layout *e, err_t *err) {
+    static const char *const proj[3] = {"gate", "up", "down"};
+    static const char *const kind[3] = {"weight", "scales", "biases"};
+    e->offset[0] = 0;
+    for (int i = 0; i < 9; i++) {
+        char name[256];
+        snprintf(name, sizeof(name), "model.layers.%d.mlp.switch_mlp.%s_proj.%s", layer,
+                 proj[i / 3], kind[i % 3]);
+        st_tensor *t = e->parts[i] = st_find(&m->ix, name);
+        if (!t) {
+            err_set(err, "missing expert tensor %s", name);
+            return -1;
         }
+        e->offset[i + 1] = e->offset[i] + (size_t)(t->nbytes / (uint64_t)t->shape[0]);
     }
-
-    for (size_t i = 0; i < npending; i++) {
-        double t0 = now_s();
-        for (int j = 0; j < 9; j++) {
-            int st = io_job_wait(&jobs[i * 9 + j]);
-            if (st) {
-                err_set(err, "expert row read failed for layer %d: %s", layer,
-                        strerror(st));
-                goto fail;
-            }
-        }
-        m->ix.rows_read += 9;
-        uint8_t *b = raw + i * blk;
-        float *w = xmalloc((size_t)(cols * moe_inter + dcols * dmoe_inter) * 2 *
-                           sizeof(float));
-        if (dequant_raw(tg, sg, bg, b + off[0], b + off[1], b + off[2], 1, w,
-                        m->cfg.group_size) != 0 ||
-            dequant_raw(tu, su, bu, b + off[3], b + off[4], b + off[5], 1,
-                        w + (size_t)cols * moe_inter, m->cfg.group_size) != 0 ||
-            dequant_raw(td, sd, bd, b + off[6], b + off[7], b + off[8], 1,
-                        w + (size_t)cols * moe_inter * 2,
-                        m->cfg.group_size) != 0) {
-            free(w);
-            goto fail;
-        }
-        double dt = now_s() - t0;
-        m->stats.expert_loads++;
-        m->stats.expert_wait_seconds += dt;
-        uint64_t bytes = (uint64_t)(cols * moe_inter + dcols * dmoe_inter) * 2 * 4;
-        m->stats.expert_bytes += bytes;
-        uint64_t key = ((uint64_t)(uint32_t)layer << 32) | (uint32_t)pending[i];
-        if (!cache_put(&m->expert_cache, key, w, bytes, 0, 0)) free(w);
-    }
-    free(pending);
-    free(jobs);
-    free(raw);
-    free(row_of);
+    e->bf16 = e->parts[1]->dtype == ST_BF16;
     return 0;
-fail:
-    free(pending);
-    free(jobs);
-    free(raw);
-    free(row_of);
+}
+
+static uint64_t expert_key(int layer, int64_t expert) {
+    return ((uint64_t)(uint32_t)layer << 32) | (uint32_t)expert;
+}
+
+static expert_read *expert_read_start(qmodel *m, int layer, int64_t expert) {
+    const expert_layout *layout = &m->layers[layer].experts;
+    expert_read *r = xmalloc(sizeof(*r));
+    r->key = expert_key(layer, expert);
+    r->row = expert;
+    r->block = xmalloc(layout->offset[9]);
+    for (int j = 0; j < 9; j++)
+        st_read_rows_async(&m->ix, layout->parts[j], &r->row, 1, r->block + layout->offset[j],
+                           &r->jobs[j]);
+    m->ix.rows_read += 9;
+    m->stats.expert_loads++;
+    m->stats.expert_bytes += layout->offset[9];
+    return r;
+}
+
+static int expert_read_find(const qmodel *m, uint64_t key) {
+    for (int i = 0; i < m->n_reads; i++)
+        if (m->reads[i]->key == key) return i;
     return -1;
+}
+
+static void expert_read_ahead(qmodel *m, int layer, const int64_t *experts, int count) {
+    for (int i = 0; i < count && m->n_reads < READ_AHEAD_MAX; i++) {
+        uint64_t key = expert_key(layer, experts[i]);
+        if (cache_peek(&m->expert_cache, key) || expert_read_find(m, key) >= 0) continue;
+        m->reads[m->n_reads++] = expert_read_start(m, layer, experts[i]);
+    }
+}
+
+// cache a finished read and free it
+static void expert_read_finish(qmodel *m, expert_read *r, int status) {
+    int layer = (int)(r->key >> 32);
+    if (status || !cache_put(&m->expert_cache, r->key, r->block,
+                             m->layers[layer].experts.offset[9], 0, 0))
+        free(r->block);
+    else
+        cache_rescore(&m->expert_cache, r->key,
+                      m->expert_heat[(size_t)layer * m->cfg.num_experts + r->row]);
+    free(r);
+}
+
+// wrong guesses still go to the cache, once they have been read
+static void expert_reads_harvest(qmodel *m, int layer) {
+    int kept = 0;
+    for (int i = 0; i < m->n_reads; i++) {
+        expert_read *r = m->reads[i];
+        int done = (int)(r->key >> 32) != layer;
+        for (int j = 0; done && j < 9; j++) done = io_job_done(&r->jobs[j]);
+        if (done) expert_read_finish(m, r, expert_read_wait(r));
+        else m->reads[kept++] = r;
+    }
+    m->n_reads = kept;
+}
+
+static void expert_project(const expert_batch *b, const uint8_t *block, int part, int n,
+                           int rows, int cols, const float *x, float *y) {
+    const size_t *offset = b->layout->offset + part * 3;
+    gemm_q4_serial(n, rows, cols, x, (const uint32_t *)(block + offset[0]), block + offset[1],
+                   block + offset[2], b->layout->bf16, b->group_size, y);
+}
+
+static void expert_run(void *context, size_t index) {
+    const expert_batch *b = context;
+    expert_task *task = &b->tasks[index];
+    if (task->read) {
+        task->status = expert_read_wait(task->read);
+        task->ready = now_s();
+    }
+    if (task->status) return;
+    int n = task->count, d = b->d, inter = b->inter;
+    float *x = xmalloc((size_t)n * (d + 2 * inter) * sizeof(float));
+    float *gate = x + (size_t)n * d, *up = gate + (size_t)n * inter;
+    for (int i = 0; i < n; i++)
+        memcpy(x + (size_t)i * d, b->x + (size_t)b->tokens[task->first + i] * d,
+               (size_t)d * sizeof(float));
+    expert_project(b, task->block, 0, n, inter, d, x, gate);
+    expert_project(b, task->block, 1, n, inter, d, x, up);
+    kernel_silu(gate, (size_t)n * inter, gate);
+    kernel_mul(gate, up, (size_t)n * inter, gate);
+    expert_project(b, task->block, 2, n, d, inter, gate, b->out + (size_t)(task->first - b->first) * d);
+    free(x);
+}
+
+#define PLE_BATCH 1024
+
+typedef struct {
+    int64_t gid;
+    size_t at;
+} ple_want;
+
+typedef struct {
+    st_tensor *parts[3]; // weight, scales, biases; the last two may be absent
+    int64_t row;
+    uint8_t *raw[3];
+    io_job jobs[3];
+    size_t first, last; // span in the sorted want list
+} ple_read;
+
+static int compare_want(const void *left, const void *right) {
+    const ple_want *a = left, *b = right;
+    return (a->gid > b->gid) - (a->gid < b->gid);
+}
+
+static size_t tensor_row_bytes(const st_tensor *t) {
+    return t ? (size_t)(t->nbytes / (uint64_t)t->shape[0]) : 0;
+}
+
+static int ple_read_start(qmodel *m, ple_read *r, err_t *err) {
+    static const char *const kind[3] = {"weight", "scales", "biases"};
+    char name[256];
+    for (int j = 0; j < 3; j++) {
+        snprintf(name, sizeof(name),
+                 "model.layers.%d.ple.ple_embedding.ngram_embedding.shard_%lld.%s",
+                 m->cfg.ple_layer, (long long)(r->row / m->ple_rows_per_shard), kind[j]);
+        r->parts[j] = st_find(&m->ix, name);
+        if (j == 0 && !r->parts[0]) {
+            err_set(err, "missing PLE shard tensor %s", name);
+            return -1;
+        }
+    }
+    r->row %= m->ple_rows_per_shard;
+    size_t side = tensor_row_bytes(r->parts[1]);
+    r->raw[0] = xcalloc(1, tensor_row_bytes(r->parts[0]) + 2 * side);
+    r->raw[1] = r->raw[0] + tensor_row_bytes(r->parts[0]);
+    r->raw[2] = r->raw[1] + side;
+    for (int j = 0; j < 3; j++) {
+        if (r->parts[j] &&
+            st_read_rows_async(&m->ix, r->parts[j], &r->row, 1, r->raw[j], &r->jobs[j]) != 0) {
+            err_set(err, "PLE row %lld out of range", (long long)r->row);
+            r->parts[j] = NULL;
+            return -1;
+        }
+    }
+    return 0;
 }
 
 static int ple_rows_load(qmodel *m, const int64_t *gids, size_t n, float *out,
                          err_t *err) {
-    int64_t rps = m->ple_rows_per_shard;
     int nhead = (m->cfg.ngram_size - 1) * m->cfg.heads_per_ngram;
-    int row_width = m->cfg.ple_embed_dim / nhead;
+    size_t width = (size_t)(m->cfg.ple_embed_dim / nhead);
+    ple_want *want = xmalloc(n * sizeof(*want));
+    size_t missing = 0;
     for (size_t i = 0; i < n; i++) {
-        int64_t gid = gids[i];
-        int64_t shard = gid / rps;
-        int64_t row = gid % rps;
-        uint64_t key = ((uint64_t)(uint32_t)shard << 32) | (uint32_t)row;
-        float *v = cache_get(&m->ple_cache, key);
-        if (!v) {
-            char wname[512];
-            snprintf(wname, sizeof(wname),
-                     "model.layers.%d.ple.ple_embedding.ngram_embedding.shard_%lld.weight",
-                     m->cfg.ple_layer, (long long)shard);
-            mweight *wshard = mw_find(&m->mw, wname);
-            if (!wshard) {
-                // shard tensors are streamed, not in the dense set; build a
-                // temporary mweight around the index entry
-                wshard = xcalloc(1, sizeof(mweight));
-                st_tensor *t = st_find(&m->ix, wname);
-                if (!t) {
-                    err_set(err, "missing PLE shard tensor %s", wname);
-                    free(wshard);
-                    return -1;
-                }
-                wshard->t = t;
-                wshard->rows = t->shape[0];
-                wshard->cols = t->shape[1];
-            }
-            v = xmalloc((size_t)row_width * sizeof(float));
-            int64_t one = row;
-            double t0 = now_s();
-            if (read_dequant_rows(m, wshard, &one, 1, v, m->cfg.ple_group_size, err) != 0) { free(v); return -1; }
-            m->stats.ple_loads++;
-            m->stats.ple_wait_seconds += now_s() - t0;
-            m->stats.ple_bytes += (uint64_t)row_width * 4;
-            if (!cache_put(&m->ple_cache, key, v, (uint64_t)row_width * 4, 0, 0)) {
-                free(v);
-                return -1;
-            }
-        }
-        memcpy(out + i * (size_t)row_width, v, (size_t)row_width * sizeof(float));
+        const float *v = cache_get(&m->ple_cache, (uint64_t)gids[i]);
+        if (v) memcpy(out + i * width, v, width * sizeof(float));
+        else want[missing++] = (ple_want){.gid = gids[i], .at = i};
     }
-    return 0;
+    qsort(want, missing, sizeof(*want), compare_want);
+    ple_read *reads = missing ? xmalloc(PLE_BATCH * sizeof(*reads)) : NULL;
+    int status = 0;
+    for (size_t next = 0; next < missing && !status;) {
+        size_t count = 0;
+        while (count < PLE_BATCH && next < missing && !status) {
+            ple_read *r = &reads[count++];
+            memset(r, 0, sizeof(*r));
+            r->row = want[next].gid;
+            r->first = next;
+            while (next < missing && want[next].gid == want[r->first].gid) next++;
+            r->last = next;
+            status = ple_read_start(m, r, err);
+        }
+        for (size_t i = 0; i < count; i++) {
+            ple_read *r = &reads[i];
+            for (int j = 0; j < 3; j++) {
+                int rc = r->parts[j] && r->jobs[j].out ? io_job_wait(&r->jobs[j]) : 0;
+                if (rc && !status) {
+                    err_set(err, "PLE row read failed: %s", strerror(rc));
+                    status = -1;
+                }
+            }
+            if (!status) {
+                float *v = xmalloc(width * sizeof(float));
+                if (r->parts[1]) {
+                    dequant_raw(r->parts[0], r->parts[1], r->parts[2], r->raw[0], r->raw[1],
+                                r->raw[2], 1, v, m->cfg.ple_group_size);
+                } else {
+                    for (size_t k = 0; k < width; k++)
+                        v[k] = bf16_to_f32(((const uint16_t *)r->raw[0])[k]);
+                }
+                for (size_t k = r->first; k < r->last; k++)
+                    memcpy(out + want[k].at * width, v, width * sizeof(float));
+                m->stats.ple_loads++;
+                m->stats.ple_bytes += width * sizeof(float);
+                if (!cache_put(&m->ple_cache, (uint64_t)want[r->first].gid, v,
+                               width * sizeof(float), 0, 0))
+                    free(v);
+            }
+            free(r->raw[0]);
+        }
+    }
+    free(reads);
+    free(want);
+    return status;
 }
 
 // ---------------------------------------------------------------------------
@@ -795,352 +897,248 @@ static void gated_residual(const float *x, const float *hc_norm,
     
 }
 
+static void dump_floats(const char *name, int n, const float *x, size_t count) {
+    const char *dir = getenv("QWEN_DUMP_DIR");
+    if (!dir) return;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s_n%d.bin", dir, name, n);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(x, sizeof(float), count, f);
+    fclose(f);
+}
+
+static void kv_reserve(const qcfg *c, qlayer *l, int rows) {
+    if (rows <= l->kv_cap) return;
+    int cap = l->kv_cap ? l->kv_cap : 256;
+    while (cap < rows) cap *= 2;
+    size_t kv_row = (size_t)c->num_kv_heads * c->head_dim * sizeof(float);
+    size_t idx_row = (size_t)c->indexer_head_dim * sizeof(float);
+    l->k_cache = xrealloc(l->k_cache, (size_t)cap * kv_row);
+    l->v_cache = xrealloc(l->v_cache, (size_t)cap * kv_row);
+    l->idx_keys = xrealloc(l->idx_keys, (size_t)cap * idx_row);
+    l->idx_blocks = xrealloc(l->idx_blocks, (size_t)(cap / c->indexer_compress_ratio + 1) * idx_row);
+    l->kv_cap = cap;
+}
+
+static void rope_tables(const qcfg *c, int half, int first, int step, int count,
+                        float *cos_out, float *sin_out) {
+    for (int i = 0; i < half; i++) {
+        float inv = powf(c->rope_theta, -(2.0f * i) / (2 * half));
+        for (int t = 0; t < count; t++) {
+            float angle = (float)(first + t * step) * inv;
+            cos_out[(size_t)t * half + i] = cosf(angle);
+            sin_out[(size_t)t * half + i] = sinf(angle);
+        }
+    }
+}
+
+// mean of each block of raw indexer keys, normalized and rotated to the block start
+static void index_blocks(const qcfg *c, qlayer *l, int half, int first, int last) {
+    if (last <= first) return;
+    int dim = c->indexer_head_dim, ratio = c->indexer_compress_ratio;
+    float *tables = xmalloc((size_t)(last - first) * half * 2 * sizeof(float));
+    float *sines = tables + (size_t)(last - first) * half;
+    rope_tables(c, half, first * ratio, ratio, last - first, tables, sines);
+    for (int b = first; b < last; b++) {
+        const float *raw = l->idx_keys + (size_t)b * ratio * dim;
+        float *block = l->idx_blocks + (size_t)b * dim;
+        for (int i = 0; i < dim; i++) {
+            float acc = 0;
+            for (int j = 0; j < ratio; j++) acc += raw[(size_t)j * dim + i];
+            block[i] = acc / ratio;
+        }
+        kernel_rmsnorm(block, l->idx_k_norm, (size_t)dim, 1e-6f, block);
+    }
+    kernel_rope_partial_rows(l->idx_blocks + (size_t)first * dim, (size_t)(last - first),
+                             (size_t)dim, (size_t)half * 2, tables, sines,
+                             l->idx_blocks + (size_t)first * dim);
+    free(tables);
+}
+
+typedef struct {
+    int start, end;
+} key_span;
+
+typedef struct {
+    const qcfg *c;
+    const qlayer *l;
+    const float *q;     // [n, h*hd]
+    const float *idx_q; // [n, idx_heads*idx_dim]
+    float *q_gate;      // [n, h, 2*hd]
+    float *out;         // [n, h*hd]
+    key_span *spans;    // [n, max_spans]
+    int *span_counts;   // [n]
+    int offset, max_spans;
+} attn_job;
+
+// keys token t may attend to: its best indexer blocks plus its own partial block
+static void attn_select(void *ctx, size_t t) {
+    attn_job *job = ctx;
+    const qcfg *c = job->c;
+    int ratio = c->indexer_compress_ratio, dim = c->indexer_head_dim;
+    int topk = c->indexer_budget / ratio;
+    int end = job->offset + (int)t + 1;
+    int visible = end / ratio;
+    key_span *spans = job->spans + t * job->max_spans;
+    if (visible <= topk) {
+        spans[0] = (key_span){0, end};
+        job->span_counts[t] = 1;
+        return;
+    }
+    float *score = xcalloc((size_t)visible * 2, sizeof(float));
+    float *dot = score + visible;
+    const float *q = job->idx_q + t * c->indexer_n_heads * dim;
+    for (int h = 0; h < c->indexer_n_heads; h++) {
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, visible, dim, 1, job->l->idx_blocks, dim,
+                    q + (size_t)h * dim, 1, 0, dot, 1);
+        for (int b = 0; b < visible; b++) score[b] += dot[b] > 0 ? dot[b] : 0;
+    }
+    int *top = xmalloc((size_t)topk * sizeof(int));
+    kernel_topk_indices(score, (size_t)visible, (size_t)topk, top);
+    uint8_t *keep = xcalloc((size_t)visible + 1, 1);
+    for (int i = 0; i < topk; i++) keep[top[i]] = 1;
+    keep[visible] = end > visible * ratio;
+    int count = 0;
+    for (int b = 0; b <= visible; b++) {
+        if (!keep[b]) continue;
+        int first = b * ratio, last = b < visible ? first + ratio : end;
+        if (count && spans[count - 1].end == first) spans[count - 1].end = last;
+        else spans[count++] = (key_span){first, last};
+    }
+    job->span_counts[t] = count;
+    free(keep);
+    free(top);
+    free(score);
+}
+
+static void attn_head(void *ctx, size_t i) {
+    attn_job *job = ctx;
+    const qcfg *c = job->c;
+    size_t t = i / c->num_attn_heads, head = i % c->num_attn_heads;
+    size_t dim = c->head_dim, row = c->num_kv_heads * dim;
+    size_t kv_head = head / (c->num_attn_heads / c->num_kv_heads);
+    const float *keys = job->l->k_cache + kv_head * dim;
+    const float *values = job->l->v_cache + kv_head * dim;
+    const key_span *spans = job->spans + t * job->max_spans;
+    int count = job->span_counts[t];
+    size_t total = 0;
+    for (int s = 0; s < count; s++) total += (size_t)(spans[s].end - spans[s].start);
+    float *weights = xmalloc(total * sizeof(float));
+    float *at = weights;
+    for (int s = 0; s < count; s++) {
+        int len = spans[s].end - spans[s].start;
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, len, (int)dim, 1.0f / sqrtf((float)dim),
+                    keys + spans[s].start * row, (int)row, job->q + i * dim, 1, 0, at, 1);
+        at += len;
+    }
+    kernel_softmax(weights, total);
+    float *out = job->out + i * dim;
+    memset(out, 0, dim * sizeof(float));
+    at = weights;
+    for (int s = 0; s < count; s++) {
+        int len = spans[s].end - spans[s].start;
+        cblas_sgemv(CblasRowMajor, CblasTrans, len, (int)dim, 1,
+                    values + spans[s].start * row, (int)row, at, 1, 1, out, 1);
+        at += len;
+    }
+    free(weights);
+    float *gate = job->q_gate + (i * 2 + 1) * dim;
+    kernel_sigmoid(gate, dim, gate);
+    kernel_mul(out, gate, dim, out);
+}
+
 // full attention with QSA indexer. x: [n, d]; out: [n, d]
 static void attention_forward(qmodel *m, qlayer *l, const float *x, int n,
-                              int offset, float *out, float *scratch) {
+                              float *out, float *scratch) {
     qcfg *c = &m->cfg;
     int d = c->hidden_size;
-    int h = c->num_attn_heads;
-    int hd = c->head_dim;
-    int kvh = c->num_kv_heads;
-    // --- indexer ---
-    float *qk = scratch;                       // [n, idx_heads*idx_hd + idx_hd]
-    float *q_ = qk + (size_t)n * (c->indexer_n_heads * c->indexer_head_dim + c->indexer_head_dim);
-    int idx_out = c->indexer_n_heads * c->indexer_head_dim;
-    gemm_bf16(n, idx_out + c->indexer_head_dim, d, x, l->idx_qk->bf16, qk);
-    
-    // append raw_k to indexer key cache (raw_k is per-token at stride
-    // idx_out + indexer_head_dim, not contiguous)
-    float *rawk = qk + idx_out;
-    if (l->idx_len + n > QMODEL_KV_CAP) {
-        // drop oldest
-        int drop = l->idx_len + n - QMODEL_KV_CAP;
-        memmove(l->idx_keys, l->idx_keys + drop * c->indexer_head_dim,
-                (size_t)(l->idx_len - drop) * c->indexer_head_dim * sizeof(float));
-        l->idx_len -= drop;
-    }
+    int h = c->num_attn_heads, hd = c->head_dim, kvh = c->num_kv_heads;
+    int half = (int)(hd * c->partial_rotary_factor) / 2;
+    int ihd = c->indexer_head_dim, idx_out = c->indexer_n_heads * ihd;
+    int offset = l->kv_len, total = offset + n;
+    kv_reserve(c, l, total);
+
+    float *qk = scratch;                                  // [n, idx_out + ihd]
+    float *idx_q = qk + (size_t)n * (idx_out + ihd);      // [n, idx_out]
+    float *q_gate = idx_q + (size_t)n * idx_out;          // [n, h, 2*hd]
+    float *q = q_gate + (size_t)n * h * hd * 2;           // [n, h*hd]
+    float *attn_out = q + (size_t)n * h * hd;             // [n, h*hd]
+    float *rope_cos = attn_out + (size_t)n * h * hd;      // [n, half]
+    float *rope_sin = rope_cos + (size_t)n * half;        // [n, half]
+    float *k = l->k_cache + (size_t)offset * kvh * hd;
+    rope_tables(c, half, offset, 1, n, rope_cos, rope_sin);
+
+    gemm_bf16(n, idx_out + ihd, d, x, l->idx_qk->bf16, qk);
+    linear_forward(l->q_proj, n, h * hd * 2, d, x, q_gate, 64);
+    linear_forward(l->k_proj, n, kvh * hd, d, x, k, 64);
+    linear_forward(l->v_proj, n, kvh * hd, d, x, l->v_cache + (size_t)offset * kvh * hd, 64);
+    dump_floats("attn_qraw", n, q_gate, (size_t)n * h * hd * 2);
+
     for (int t = 0; t < n; t++) {
-        memcpy(l->idx_keys + (size_t)(l->idx_len + t) * c->indexer_head_dim,
-               rawk + (size_t)t * (idx_out + c->indexer_head_dim),
-               (size_t)c->indexer_head_dim * sizeof(float));
+        const float *cs = rope_cos + (size_t)t * half, *sn = rope_sin + (size_t)t * half;
+        const float *raw = qk + (size_t)t * (idx_out + ihd);
+        float *iq = idx_q + (size_t)t * idx_out;
+        for (int hh = 0; hh < c->indexer_n_heads; hh++)
+            kernel_rmsnorm(raw + (size_t)hh * ihd, l->idx_q_norm, (size_t)ihd, 1e-6f,
+                           iq + (size_t)hh * ihd);
+        kernel_rope_partial(iq, (size_t)c->indexer_n_heads, (size_t)ihd, (size_t)half * 2, cs, sn, iq);
+        memcpy(l->idx_keys + (size_t)(offset + t) * ihd, raw + idx_out, (size_t)ihd * sizeof(float));
+
+        float *qt = q + (size_t)t * h * hd;
+        for (int hh = 0; hh < h; hh++)
+            kernel_rmsnorm(q_gate + ((size_t)t * h + hh) * hd * 2, l->q_norm, (size_t)hd, 1e-6f,
+                           qt + (size_t)hh * hd);
+        kernel_rope_partial(qt, (size_t)h, (size_t)hd, (size_t)half * 2, cs, sn, qt);
+        float *kt = k + (size_t)t * kvh * hd;
+        for (int hh = 0; hh < kvh; hh++)
+            kernel_rmsnorm(kt + (size_t)hh * hd, l->k_norm, (size_t)hd, 1e-6f, kt + (size_t)hh * hd);
+        kernel_rope_partial(kt, (size_t)kvh, (size_t)hd, (size_t)half * 2, cs, sn, kt);
     }
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/idx_keys_n%zu.bin", dd, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(l->idx_keys, sizeof(float), (size_t)(l->idx_len + n) * c->indexer_head_dim, f);
-                fclose(f);
-            }
-        }
-    }
-    int kv_len = l->idx_len + n;
-    l->idx_len = kv_len;
-    // q/k projections
-    float *qbuf = q_ + (size_t)n * (idx_out + c->indexer_head_dim); // [n, h*hd*2]
-    float *kbuf = qbuf + (size_t)n * h * hd * 2;                    // [n, kvh*hd]
-    float *vbuf = kbuf + (size_t)n * kvh * hd;                      // [n, kvh*hd]
-    float *scores = vbuf + (size_t)n * kvh * hd;                    // [n, h, kv_len]
-    float *attn_out = scores + (size_t)n * h * kv_len;              // [n, h*hd]
-    linear_forward(l->q_proj, n, h * hd * 2, d, x, qbuf, 64);
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/attn_qraw_n%zu.bin", dd, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(qbuf, sizeof(float), (size_t)n * h * hd * 2, f);
-                fclose(f);
-            }
-        }
-    }
-    linear_forward(l->k_proj, n, kvh * hd, d, x, kbuf, 64);
-    linear_forward(l->v_proj, n, kvh * hd, d, x, vbuf, 64);
-    // append v to cache (k is cached after norm+rope below)
-    if (l->kv_len + n > QMODEL_KV_CAP) {
-        int drop = l->kv_len + n - QMODEL_KV_CAP;
-        memmove(l->v_cache, l->v_cache + (size_t)drop * kvh * hd, (size_t)(l->kv_len - drop) * kvh * hd * sizeof(float));
-        l->kv_len -= drop;
-    }
-    memcpy(l->v_cache + (size_t)l->kv_len * kvh * hd, vbuf, (size_t)n * kvh * hd * sizeof(float));
-    int kv_total = l->kv_len + n;
-    l->kv_len = kv_total;
-    
-    // q/k norms and rope
-    float *q_normed = attn_out; // reuse [n, h*hd]
-    float *k_normed = q_normed + (size_t)n * h * hd; // [n, kvh*hd]
-    float *rope_cos = k_normed + (size_t)n * kvh * hd; // [max(n, kv_len)]
-    float *rope_sin = rope_cos + QMODEL_KV_CAP;
-    int rot_dim = (int)(hd * c->partial_rotary_factor);
-    // build cos/sin for positions offset..offset+n-1
-    {
-        float *inv = xmalloc((size_t)(rot_dim / 2) * sizeof(float));
-        for (int i = 0; i < rot_dim / 2; i++) {
-            inv[i] = powf(c->rope_theta, -(2.0f * i) / rot_dim);
-        }
-        for (int t = 0; t < n; t++) {
-            int64_t pos = offset + t;
-            for (int i = 0; i < rot_dim / 2; i++) {
-                float ang = (float)pos * inv[i];
-                rope_cos[t * (rot_dim / 2) + i] = cosf(ang);
-                rope_sin[t * (rot_dim / 2) + i] = sinf(ang);
-            }
-        }
-        free(inv);
-    }
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/rope_cs_n%zu.bin", dd, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(rope_cos, sizeof(float), (size_t)n * (rot_dim / 2), f);
-                fwrite(rope_sin, sizeof(float), (size_t)n * (rot_dim / 2), f);
-                fclose(f);
-            }
-        }
-    }
-    for (int t = 0; t < n; t++) {
-        const float *qrow = qbuf + (size_t)t * h * hd * 2;
-        float *qrow_n = q_normed + (size_t)t * h * hd;
-        for (int hh = 0; hh < h; hh++) {
-            kernel_rmsnorm(qrow + (size_t)hh * hd * 2, l->q_norm, (size_t)hd, 1e-6f, qrow_n + (size_t)hh * hd);
-        }
-        kernel_rope_partial(qrow_n, h, hd, (size_t)rot_dim, rope_cos + (size_t)t * (rot_dim / 2), rope_sin + (size_t)t * (rot_dim / 2), qrow_n);
-        const float *krow = kbuf + (size_t)t * kvh * hd;
-        float *krow_n = k_normed + (size_t)t * kvh * hd;
-        for (int hh = 0; hh < kvh; hh++) {
-            kernel_rmsnorm(krow + (size_t)hh * hd, l->k_norm, (size_t)hd, 1e-6f, krow_n + (size_t)hh * hd);
-        }
-        kernel_rope_partial(krow_n, kvh, hd, (size_t)rot_dim, rope_cos + (size_t)t * (rot_dim / 2), rope_sin + (size_t)t * (rot_dim / 2), krow_n);
-    }
-    memcpy(l->k_cache + (size_t)(l->kv_len - n) * kvh * hd, k_normed,
-           (size_t)n * kvh * hd * sizeof(float));
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/attn_qk_n%zu.bin", dd, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(q_normed, sizeof(float), (size_t)n * h * hd, f);
-                fwrite(k_normed, sizeof(float), (size_t)n * kvh * hd, f);
-                fclose(f);
-            }
-        }
-    }
-    
-    // scores: [n, h, kv_total] with causal mask and sparse indexer mask
-    for (int t = 0; t < n; t++) {
-        for (int hh = 0; hh < h; hh++) {
-            int kh = hh % kvh;
-            const float *qrow = q_normed + ((size_t)t * h + hh) * hd;
-            const float *kbase = l->k_cache + (size_t)kh * hd;
-            float *srow = scores + ((size_t)t * h + hh) * kv_total;
-            for (int kk = 0; kk < kv_total; kk++) {
-                const float *krow = kbase + (size_t)kk * kvh * hd;
-                float acc = 0;
-                for (int i = 0; i < hd; i++) acc += qrow[i] * krow[i];
-                srow[kk] = acc * (1.0f / sqrtf((float)hd));
-                // causal
-                if (kk > offset + t) srow[kk] = -INFINITY;
-            }
-        }
-    }
-    // sparse indexer mask (only when kv_total > budget)
-    if (kv_total > c->indexer_budget) {
-        // compute sparse mask per token and apply
-        int compress = c->indexer_compress_ratio;
-        int n_blocks = kv_total / compress;
-        int block_topk = c->indexer_budget / compress;
-        float *pooled = xmalloc((size_t)n_blocks * c->indexer_head_dim * sizeof(float));
-        for (int b = 0; b < n_blocks; b++) {
-            const float *block = l->idx_keys + (size_t)b * compress * c->indexer_head_dim;
-            float *p = pooled + (size_t)b * c->indexer_head_dim;
-            for (int i = 0; i < c->indexer_head_dim; i++) {
-                float acc = 0;
-                for (int j = 0; j < compress; j++) acc += block[(size_t)j * c->indexer_head_dim + i];
-                p[i] = acc / compress;
-            }
-            kernel_rmsnorm(p, l->idx_k_norm, (size_t)c->indexer_head_dim, 1e-6f, p);
-        }
-        // rope pooled at block starts and q
-        float *bcos = xmalloc((size_t)n_blocks * (rot_dim / 2) * sizeof(float));
-        float *bsin = xmalloc((size_t)n_blocks * (rot_dim / 2) * sizeof(float));
-        {
-            float *inv = xmalloc((size_t)(rot_dim / 2) * sizeof(float));
-            for (int i = 0; i < rot_dim / 2; i++) inv[i] = powf(c->rope_theta, -(2.0f * i) / rot_dim);
-            for (int b = 0; b < n_blocks; b++) {
-                for (int i = 0; i < rot_dim / 2; i++) {
-                    float a = (float)(b * compress) * inv[i];
-                    bcos[b * (rot_dim / 2) + i] = cosf(a);
-                    bsin[b * (rot_dim / 2) + i] = sinf(a);
-                }
-            }
-            free(inv);
-        }
-        {
-            const char *dd = getenv("QWEN_DUMP_DIR");
-            if (dd) {
-                char path[1024];
-                snprintf(path, sizeof(path), "%s/idx_bcos_n%zu.bin", dd, (size_t)n);
-                FILE *f = fopen(path, "wb");
-                if (f) {
-                    fwrite(bcos, sizeof(float), (size_t)n_blocks * (rot_dim / 2), f);
-                    fwrite(bsin, sizeof(float), (size_t)n_blocks * (rot_dim / 2), f);
-                    fclose(f);
-                }
-            }
-        }
-        kernel_rope_partial_rows(pooled, (size_t)n_blocks, (size_t)c->indexer_head_dim, (size_t)rot_dim, bcos, bsin, pooled);
-        float *qscore = xmalloc((size_t)c->indexer_n_heads * c->indexer_head_dim * sizeof(float));
-        float *bscores = xmalloc((size_t)n_blocks * sizeof(float));
-        int *top = xmalloc((size_t)block_topk * sizeof(int));
-        for (int t = 0; t < n; t++) {
-            // q indexer: [n, idx_heads, idx_hd] from qk
-            for (int hh = 0; hh < c->indexer_n_heads; hh++) {
-                kernel_rmsnorm(qk + (size_t)t * (idx_out + c->indexer_head_dim) + (size_t)hh * c->indexer_head_dim,
-                               l->idx_q_norm,
-                               (size_t)c->indexer_head_dim, 1e-6f,
-                               qscore + (size_t)hh * c->indexer_head_dim);
-            }
-            kernel_rope_partial(qscore, c->indexer_n_heads, (size_t)c->indexer_head_dim, (size_t)rot_dim, rope_cos + (size_t)t * (rot_dim / 2), rope_sin + (size_t)t * (rot_dim / 2), qscore);
-        {
-            const char *dd = getenv("QWEN_DUMP_DIR");
-            if (dd) {
-                char path[1024];
-                snprintf(path, sizeof(path), "%s/idx_q_t%d_n%zu.bin", dd, t, (size_t)n);
-                FILE *f = fopen(path, "wb");
-                if (f) {
-                    fwrite(qscore, sizeof(float), (size_t)c->indexer_n_heads * c->indexer_head_dim, f);
-                    fclose(f);
-                }
-                snprintf(path, sizeof(path), "%s/idx_pooled_n%zu.bin", dd, (size_t)n);
-                f = fopen(path, "wb");
-                if (f) {
-                    fwrite(pooled, sizeof(float), (size_t)n_blocks * c->indexer_head_dim, f);
-                    fclose(f);
-                }
-            }
-        }
-            // scores over blocks
-            float *bscores = xmalloc((size_t)n_blocks * sizeof(float));
-            for (int b = 0; b < n_blocks; b++) {
-                float acc = 0;
-                const float *pb = pooled + (size_t)b * c->indexer_head_dim;
-                for (int hh = 0; hh < c->indexer_n_heads; hh++) {
-                    const float *qq = qscore + (size_t)hh * c->indexer_head_dim;
-                    float dot = 0;
-                    for (int i = 0; i < c->indexer_head_dim; i++) {
-                        float v = qq[i] * pb[i];
-                        dot += v > 0 ? v : 0;
-                    }
-                    acc += dot;
-                }
-                bscores[b] = acc / sqrtf((float)c->indexer_head_dim);
-                // visibility: block_end <= q_pos
-                if ((int64_t)(b * compress + compress - 1) > offset + t) bscores[b] = -INFINITY;
-            }
-            
-            // topk blocks
-            int *top = xmalloc((size_t)block_topk * sizeof(int));
-            kernel_topk_indices(bscores, (size_t)n_blocks, (size_t)block_topk, top);
-            {
-                const char *dd = getenv("QWEN_DUMP_DIR");
-                if (dd) {
-                    char path[1024];
-                    snprintf(path, sizeof(path), "%s/idx_scores_t%d_n%zu.bin", dd, t, (size_t)n);
-                    FILE *f = fopen(path, "wb");
-                    if (f) {
-                        fwrite(bscores, sizeof(float), (size_t)n_blocks, f);
-                        fclose(f);
-                    }
-                }
-            }
-            // apply mask: keep blocks + own tail
-            for (int hh = 0; hh < h; hh++) {
-                float *srow = scores + ((size_t)t * h + hh) * kv_total;
-                for (int kk = 0; kk < kv_total; kk++) {
-                    int block = kk / compress;
-                    int keep = 0;
-                    if (block < n_blocks) {
-                        for (int b = 0; b < block_topk; b++) {
-                            if (top[b] == block) { keep = 1; break; }
-                        }
-                    }
-                    // own tail: keys in the current block up to q position
-                    int64_t own_start = ((offset + t + 1) / compress) * compress;
-                    if (kk >= own_start && kk <= offset + t) keep = 1;
-                    if (!keep && kk <= offset + t) srow[kk] = -INFINITY;
-                }
-            }
-        }
-        free(qscore);
-        free(bscores);
-        free(top);
-        free(pooled);
-        free(bcos);
-        free(bsin);
-        {
-            const char *dd = getenv("QWEN_DUMP_DIR");
-            if (dd) {
-                char path[1024];
-                snprintf(path, sizeof(path), "%s/attn_mask_n%zu.bin", dd, (size_t)n);
-                FILE *f = fopen(path, "wb");
-                if (f) {
-                    uint8_t *mask = xmalloc((size_t)n * h * kv_total);
-                    for (int t = 0; t < n; t++)
-                        for (int hh = 0; hh < h; hh++)
-                            for (int kk = 0; kk < kv_total; kk++)
-                                mask[((size_t)t * h + hh) * kv_total + kk] =
-                                    isinf(scores[((size_t)t * h + hh) * kv_total + kk]) ? 0 : 1;
-                    fwrite(mask, 1, (size_t)n * h * kv_total, f);
-                    free(mask);
-                }
-            }
-        }
-    }
-    
-    // softmax + weighted sum of v
-    for (int t = 0; t < n; t++) {
-        for (int hh = 0; hh < h; hh++) {
-            float *srow = scores + ((size_t)t * h + hh) * kv_total;
-            kernel_softmax(srow, (size_t)kv_total);
-        }
-    }
-    for (int t = 0; t < n; t++) {
-        for (int hh = 0; hh < h; hh++) {
-            int kh = hh % kvh;
-            const float *srow = scores + ((size_t)t * h + hh) * kv_total;
-            const float *vbase = l->v_cache + (size_t)kh * hd;
-            float *orow = attn_out + ((size_t)t * h + hh) * hd;
-            for (int i = 0; i < hd; i++) {
-                float acc = 0;
-                for (int kk = 0; kk < kv_total; kk++) {
-                    acc += srow[kk] * vbase[(size_t)kk * kvh * hd + i];
-                }
-                orow[i] = acc;
-            }
-        }
-    }
-    // gate the attention output (before o_proj), then project
-    // q_proj rows interleave q and gate per head: [h0 q|gate h1 q|gate ...]
-    for (int t = 0; t < n; t++) {
-        for (int hh = 0; hh < h; hh++) {
-            const float *grow = qbuf + (size_t)t * h * hd * 2 + (size_t)hh * hd * 2 + hd;
-            float *orow = attn_out + ((size_t)t * h + hh) * hd;
-            for (int i = 0; i < hd; i++) {
-                float g = 1.0f / (1.0f + expf(-grow[i]));
-                orow[i] *= g;
-            }
-        }
-    }
-    
+    int blocks = total / c->indexer_compress_ratio;
+    index_blocks(c, l, half, offset / c->indexer_compress_ratio, blocks);
+    l->kv_len = total;
+    dump_floats("idx_keys", n, l->idx_keys, (size_t)total * ihd);
+    dump_floats("attn_q", n, q, (size_t)n * h * hd);
+    dump_floats("attn_k", n, k, (size_t)n * kvh * hd);
+
+    int topk = c->indexer_budget / c->indexer_compress_ratio;
+    int max_spans = blocks <= topk ? 1 : topk + 1;
+    attn_job job = {.c = c, .l = l, .q = q, .idx_q = idx_q, .q_gate = q_gate, .out = attn_out,
+                    .spans = xmalloc((size_t)n * max_spans * sizeof(key_span)),
+                    .span_counts = xmalloc((size_t)n * sizeof(int)),
+                    .offset = offset, .max_spans = max_spans};
+    if (max_spans == 1) for (int t = 0; t < n; t++) attn_select(&job, (size_t)t);
+    else dispatch_apply_f((size_t)n, DISPATCH_APPLY_AUTO, &job, attn_select);
+    dispatch_apply_f((size_t)n * h, DISPATCH_APPLY_AUTO, &job, attn_head);
+    free(job.spans);
+    free(job.span_counts);
     linear_forward(l->o_proj, n, d, h * hd, attn_out, out, 64);
+}
+
+typedef struct {
+    const qcfg *c;
+    const qlayer *l;
+    const float *q, *k, *v, *a, *b;
+    float *out;
+    int n;
+} delta_job;
+
+static void delta_head(void *ctx, size_t h) {
+    const delta_job *job = ctx;
+    const qcfg *c = job->c;
+    size_t hk = c->linear_num_key_heads, hv = c->linear_num_value_heads;
+    size_t dk = c->linear_key_head_dim, dv = c->linear_value_head_dim;
+    size_t kh = h / (hv / hk);
+    float *state = job->l->rec_state + h * dv * dk;
+    float rate = -expf(job->l->a_log[h]);
+    for (size_t t = 0; t < (size_t)job->n; t++) {
+        float decay = expf(rate * log1pf(expf(job->a[t * hv + h] + job->l->dt_bias[h])));
+        float beta = 1.0f / (1.0f + expf(-job->b[t * hv + h]));
+        kernel_delta_step(state, job->q + (t * hk + kh) * dk, job->k + (t * hk + kh) * dk,
+                          job->v + (t * hv + h) * dv, decay, beta, dv, dk,
+                          job->out + (t * hv + h) * dv);
+    }
 }
 
 // gated deltanet. x: [n, d]; out: [n, d]
@@ -1153,7 +1151,6 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
     int key_dim = hk * dk, value_dim = hv * dv;
     int conv_dim = key_dim * 2 + value_dim;
     int kconv = c->linear_conv_kernel_dim;
-    int repeat = hv / hk;
     float *mixed = scratch;                       // [n, conv_dim]
     float *z = mixed + (size_t)n * conv_dim;      // [n, value_dim]
     float *ab = z + (size_t)n * value_dim;        // [n, 2*hv]
@@ -1180,10 +1177,7 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
     memcpy(l->conv_state, conv_in + (size_t)n * conv_dim, (size_t)(kconv - 1) * conv_dim * sizeof(float));
     // conv1d depthwise over conv_in (kconv-1+n rows), take last n rows
     kernel_conv1d_depthwise(conv_in, (size_t)((kconv - 1) + n), (size_t)conv_dim,
-                            l->conv1d->bf16, (size_t)kconv, 1, conv_out);
-    // shift: conv_out[t] corresponds to input t - (kconv-1); we want output for
-    // input positions kconv-1 .. kconv-1+n-1 -> conv_out rows (kconv-1)..(kconv-1+n-1)
-    memmove(conv_out, conv_out + (size_t)(kconv - 1) * conv_dim, (size_t)n * conv_dim * sizeof(float));
+                            l->conv1d->bf16, (size_t)kconv, 1, (size_t)(kconv - 1), conv_out);
     kernel_silu(conv_out, (size_t)n * conv_dim, conv_out);
     {
         const char *dd = getenv("QWEN_DUMP_DIR");
@@ -1219,35 +1213,9 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
     }
     
     
-    // recurrence
-    for (int t = 0; t < n; t++) {
-        const float *qt = q + (size_t)t * key_dim;
-        const float *kt = k + (size_t)t * key_dim;
-        const float *vt = v + (size_t)t * value_dim;
-        for (int h = 0; h < hv; h++) {
-            int kh = h / repeat;
-            float gv = expf(-expf(l->a_log[h]) * log1pf(expf(a[t * hv + h] + l->dt_bias[h])));
-            float beta = 1.0f / (1.0f + expf(-b[t * hv + h]));
-            float *state = l->rec_state + ((size_t)h * dv) * dk;
-            const float *krow = kt + (size_t)kh * dk;
-            const float *qrow = qt + (size_t)kh * dk;
-            const float *vrow = vt + (size_t)h * dv;
-            for (int dd = 0; dd < dv; dd++) {
-                float kv_mem = 0;
-                float *srow = state + (size_t)dd * dk;
-                for (int i = 0; i < dk; i++) {
-                    srow[i] *= gv;
-                    kv_mem += srow[i] * krow[i];
-                }
-                float delta = (vrow[dd] - kv_mem) * beta;
-                for (int i = 0; i < dk; i++) srow[i] += krow[i] * delta;
-                float acc = 0;
-                for (int i = 0; i < dk; i++) acc += srow[i] * qrow[i];
-                out_raw[(size_t)t * hv * dv + (size_t)h * dv + dd] = acc;
-            }
-        }
-    }
-    
+    delta_job job = {.c = c, .l = l, .q = q, .k = k, .v = v, .a = a, .b = b, .out = out_raw, .n = n};
+    dispatch_apply_f((size_t)hv, DISPATCH_APPLY_AUTO, &job, delta_head);
+
     // rmsnorm_gated + out_proj
     {
         const char *dd = getenv("QWEN_DUMP_DIR");
@@ -1266,10 +1234,8 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
             float *orow = out_raw + ((size_t)t * hv + h) * dv;
             float *zrow = z + ((size_t)t * hv + h) * dv;
             kernel_rmsnorm(orow, l->lin_norm, (size_t)dv, 1e-6f, orow);
-            for (int i = 0; i < dv; i++) {
-                float sg = 1.0f / (1.0f + expf(-zrow[i]));
-                orow[i] *= sg;
-            }
+            kernel_sigmoid(zrow, (size_t)dv, zrow);
+            kernel_mul(orow, zrow, (size_t)dv, orow);
         }
     }
     
@@ -1277,8 +1243,157 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
     (void)g;
 }
 
-// moe. x: [n, d]; out: [n, d]
-static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
+// experts are evicted by how often they were routed to, each token counting
+// ROUTE_DECAY_BITS (5%) less than the next
+static void route_record(qmodel *m, int layer, const int *experts, int count) {
+    double now = m->route_clock[layer] += ROUTE_DECAY_BITS;
+    double *heat = m->expert_heat + (size_t)layer * m->cfg.num_experts;
+    for (int i = 0; i < count; i++) {
+        double old = heat[experts[i]];
+        heat[experts[i]] = now + log2(1.0 + exp2(old - now));
+        cache_rescore(&m->expert_cache, expert_key(layer, experts[i]), heat[experts[i]]);
+    }
+}
+
+static void center(float *x, int n) {
+    float mean;
+    vDSP_meanv(x, 1, &mean, (vDSP_Length)n);
+    for (int i = 0; i < n; i++) x[i] -= mean;
+}
+
+typedef struct {
+    int64_t expert;
+    int votes;
+    float best;
+} route_vote;
+
+static int compare_votes(const void *left, const void *right) {
+    const route_vote *a = left, *b = right;
+    if (a->votes != b->votes) return b->votes - a->votes;
+    return (a->best < b->best) - (a->best > b->best);
+}
+
+// run the next layer's router on this layer's state and start reading the
+// experts it picks. long prompts vote with a sample of their tokens
+static void lookahead_start(qmodel *m, int layer, const float *h, int n) {
+    qcfg *c = &m->cfg;
+    int n_exp = c->num_experts, d = c->hidden_size, hc_dim = c->hc_count * d;
+    m->guess_layer = -1;
+    if (m->prefetch < 1 || layer >= c->n_layers) return;
+    qlayer *l = &m->layers[layer];
+    int step = (n - 1) / LOOKAHEAD_ROWS + 1, rows = (n - 1) / step + 1;
+    float *state = xmalloc((size_t)rows * (d + 3 * hc_dim + c->hc_lowrank) * sizeof(float));
+    float *mixed = state + (size_t)rows * hc_dim;
+    for (int t = 0; t < rows; t++)
+        memcpy(state + (size_t)t * hc_dim, h + (size_t)t * step * hc_dim, (size_t)hc_dim * sizeof(float));
+    gated_residual(state, l->mh_norm, l->mh_down, l->mh_up, NULL, c->hc_count, d, c->hc_lowrank,
+                   rows, mixed, NULL, mixed + (size_t)rows * d);
+    gemm_bf16(rows, n_exp, d, mixed, l->gate->bf16, m->guess);
+    free(state);
+    m->guess_layer = layer;
+    const float *bias = m->guess_bias + (size_t)layer * n_exp;
+    int per_token = m->prefetch < n_exp ? m->prefetch : n_exp;
+    float *scores = xmalloc((size_t)n_exp * sizeof(float));
+    int *top = xmalloc((size_t)per_token * sizeof(int));
+    route_vote *votes = xcalloc((size_t)n_exp, sizeof(*votes));
+    for (int t = 0; t < rows; t++) {
+        float *row = m->guess + (size_t)t * n_exp;
+        center(row, n_exp);
+        kernel_add(row, bias, (size_t)n_exp, scores);
+        kernel_topk_indices(scores, (size_t)n_exp, (size_t)per_token, top);
+        for (int i = 0; i < per_token; i++) {
+            route_vote *v = &votes[top[i]];
+            float score = scores[top[i]];
+            if (!v->votes++ || score > v->best) v->best = score;
+        }
+    }
+    int count = 0;
+    for (int e = 0; e < n_exp; e++) {
+        if (!votes[e].votes) continue;
+        votes[count] = votes[e];
+        votes[count++].expert = e;
+    }
+    qsort(votes, (size_t)count, sizeof(*votes), compare_votes);
+    for (int i = 0; i < count; i++) expert_read_ahead(m, layer, &votes[i].expert, 1);
+    free(votes);
+    free(top);
+    free(scores);
+}
+
+// move the bias toward the error of the last guess
+static void lookahead_learn(qmodel *m, int layer, const float *logits, int n) {
+    if (m->guess_layer != layer) return;
+    size_t n_exp = (size_t)m->cfg.num_experts;
+    int step = (n - 1) / LOOKAHEAD_ROWS + 1, rows = (n - 1) / step + 1;
+    double seen = (double)(m->guess_seen[layer] += rows);
+    double rate = fmax(1 - pow(1 - LOOKAHEAD_RATE, rows), rows / seen);
+    float *row = xmalloc(n_exp * 2 * sizeof(float)), *drift = row + n_exp;
+    memset(drift, 0, n_exp * sizeof(float));
+    for (int t = 0; t < rows; t++) {
+        memcpy(row, logits + (size_t)t * step * n_exp, n_exp * sizeof(float));
+        center(row, (int)n_exp);
+        for (size_t e = 0; e < n_exp; e++) drift[e] += row[e] - m->guess[(size_t)t * n_exp + e];
+    }
+    float *bias = m->guess_bias + (size_t)layer * n_exp;
+    for (size_t e = 0; e < n_exp; e++) bias[e] += (float)rate * (drift[e] / rows - bias[e]);
+    free(row);
+}
+
+// run a batch of experts in parallel, cached ones first so they compute while
+// the others are read, and add their weighted outputs to out
+static int experts_forward(qmodel *m, int layer, const int64_t *ids, int count, const int *ends,
+                           int first, int last, const int *tokens, const float *share,
+                           const float *x, float *out, int rest, const float *h, int n,
+                           err_t *err) {
+    int d = m->cfg.hidden_size;
+    expert_task tasks[EXPERT_BATCH];
+    float *results = xmalloc((size_t)(last - first) * d * sizeof(float));
+    int cached = 0, loading = 0, status = 0;
+    double started = now_s();
+    for (int i = 0; i < count; i++) {
+        uint64_t key = expert_key(layer, ids[i]);
+        uint8_t *block = cache_get(&m->expert_cache, key);
+        int at = block ? cached++ : count - ++loading;
+        int begin = i ? ends[ids[i - 1]] : first;
+        tasks[at] = (expert_task){.block = block, .first = begin, .count = ends[ids[i]] - begin};
+        if (block) continue;
+        int found = expert_read_find(m, key);
+        if (found < 0) {
+            tasks[at].read = expert_read_start(m, layer, ids[i]);
+        } else {
+            tasks[at].read = m->reads[found];
+            m->reads[found] = m->reads[--m->n_reads];
+        }
+        tasks[at].block = tasks[at].read->block;
+    }
+    if (rest) expert_read_ahead(m, layer, ids + count, rest);
+    else lookahead_start(m, layer + 1, h, n);
+    expert_batch batch = {.layout = &m->layers[layer].experts, .tasks = tasks, .tokens = tokens,
+                          .x = x, .out = results, .first = first, .d = d,
+                          .inter = m->cfg.moe_intermediate_size, .group_size = m->cfg.group_size};
+    dispatch_apply_f((size_t)count, DISPATCH_APPLY_AUTO, &batch, expert_run);
+    double ready = started;
+    for (int i = cached; i < count; i++) {
+        if (tasks[i].ready > ready) ready = tasks[i].ready;
+        if (tasks[i].status && !status) {
+            status = -1;
+            err_set(err, "expert row read failed for layer %d: %s", layer,
+                    strerror(tasks[i].status));
+        }
+    }
+    for (int i = first; !status && i < last; i++) {
+        const float *result = results + (size_t)(i - first) * d;
+        float *y = out + (size_t)tokens[i] * d;
+        for (int j = 0; j < d; j++) y[j] += share[i] * result[j];
+    }
+    for (int i = cached; i < count; i++) expert_read_finish(m, tasks[i].read, tasks[i].status);
+    m->stats.expert_wait_seconds += ready - started;
+    free(results);
+    return status;
+}
+
+// moe. x: [n, d]; h: [n, hc*d] state behind x; out: [n, d]
+static int moe_forward(qmodel *m, qlayer *l, const float *x, const float *h, int n, float *out,
                        float *scratch, err_t *err) {
     qcfg *c = &m->cfg;
     int d = c->hidden_size;
@@ -1292,12 +1407,10 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
     int *tok_ids = idx + (size_t)n * topk;
     float *weights = (float *)(tok_ids + (size_t)n * topk);
     float *logits = weights + (size_t)n * topk;
-    float *x_sel = logits + (size_t)n * n_exp;
-    float *g_out = x_sel + (size_t)n * d;
-    float *u_out = g_out + (size_t)n * moe_inter;
-    float *r_out = u_out + (size_t)n * moe_inter;
-    float *sh = r_out + (size_t)n * d;
+    float *share = logits + (size_t)n * n_exp; // weight of each listed token
+    float *sh = share + (size_t)n * topk;
     float *sh_out = sh + (size_t)n * moe_inter;
+    int layer = (int)(l - m->layers);
     gemm_bf16(n, n_exp, d, x, l->gate->bf16, logits);
     for (int t = 0; t < n; t++) {
         kernel_topk_indices(logits + (size_t)t * n_exp, (size_t)n_exp, (size_t)topk,
@@ -1316,75 +1429,34 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
             sum += e;
         }
         for (int s = 0; s < topk; s++) weights[(size_t)t * topk + s] /= sum;
+        route_record(m, layer, idx + (size_t)t * topk, topk);
     }
     memset(out, 0, (size_t)n * d * sizeof(float));
-    // unique experts
-    size_t nunique = 0;
-    for (int t = 0; t < n; t++) {
-        for (int s = 0; s < topk; s++) {
-            int64_t e = idx[(size_t)t * topk + s];
-            int seen = 0;
-            for (size_t u = 0; u < nunique; u++) {
-                if (unique[u] == e) { seen = 1; break; }
-            }
-            if (!seen) unique[nunique++] = e;
-        }
+    lookahead_learn(m, layer, logits, n);
+    // group the token list by expert
+    int *start = xcalloc((size_t)n_exp + 1, sizeof(int));
+    for (int i = 0; i < n * topk; i++) start[idx[i] + 1]++;
+    int nunique = 0;
+    for (int e = 0; e < n_exp; e++) {
+        if (start[e + 1]) unique[nunique++] = e;
+        start[e + 1] += start[e];
     }
-    if (experts_load(m, l - m->layers, unique, nunique, err) != 0) {
-        return -1;
+    for (int i = 0; i < n * topk; i++) {
+        int at = start[idx[i]]++;
+        tok_ids[at] = i / topk;
+        share[at] = weights[i];
     }
-    // per expert: gather tokens and compute
-    int layer = (int)(l - m->layers);
-    for (size_t u = 0; u < nunique; u++) {
-        int64_t e = unique[u];
-        uint64_t key = ((uint64_t)(uint32_t)layer << 32) | (uint32_t)e;
-        float *w = cache_get(&m->expert_cache, key);
-        if (!w) {
-            // the unique set exceeded the cache budget and this expert was
-            // evicted before use; load it on demand
-            if (experts_load(m, layer, &e, 1, err) != 0) {
-                return -1;
-            }
-            w = cache_get(&m->expert_cache, key);
-        }
-        if (!w) {
-            err_set(err, "expert %lld vanished from cache", (long long)e);
-            return -1;
-        }
-        // gather tokens routing to this expert
-        size_t ntoks = 0;
-        for (int t = 0; t < n; t++) {
-            for (int s = 0; s < topk; s++) {
-                if (idx[(size_t)t * topk + s] == e) {
-                    tok_ids[ntoks++] = t;
-                    break;
-                }
-            }
-        }
-        if (ntoks == 0) continue;
-        for (size_t i = 0; i < ntoks; i++) {
-            memcpy(x_sel + i * (size_t)d, x + (size_t)tok_ids[i] * d, (size_t)d * sizeof(float));
-        }
-        const float *wg = w;
-        const float *wu = w + (size_t)d * moe_inter;
-        const float *wd = w + (size_t)d * moe_inter * 2;
-        gemm_fp32((int)ntoks, moe_inter, d, x_sel, wg, g_out);
-        gemm_fp32((int)ntoks, moe_inter, d, x_sel, wu, u_out);
-        kernel_silu(g_out, ntoks * (size_t)moe_inter, g_out);
-        kernel_mul(g_out, u_out, ntoks * (size_t)moe_inter, g_out);
-        gemm_fp32((int)ntoks, d, moe_inter, g_out, wd, r_out);
-        for (size_t i = 0; i < ntoks; i++) {
-            int t = tok_ids[i];
-            for (int s = 0; s < topk; s++) {
-                if (idx[(size_t)t * topk + s] == e) {
-                    float wgt = weights[(size_t)t * topk + s];
-                    for (int j = 0; j < d; j++) {
-                        out[(size_t)t * d + j] += wgt * r_out[i * (size_t)d + j];
-                    }
-                }
-            }
-        }
+    int status = 0;
+    for (int from = 0, first = 0; !status && from < nunique; from += EXPERT_BATCH) {
+        int count = nunique - from < EXPERT_BATCH ? nunique - from : EXPERT_BATCH;
+        int last = start[unique[from + count - 1]];
+        status = experts_forward(m, layer, unique + from, count, start, first, last, tok_ids,
+                                 share, x, out, nunique - from - count, h, n, err);
+        first = last;
     }
+    free(start);
+    expert_reads_harvest(m, layer + 1);
+    if (status) return -1;
     // shared expert
     {
         float *gatev = sh_out + (size_t)n * d;
@@ -1404,60 +1476,71 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, int n, float *out,
     return 0;
 }
 
-// ple layer: adds to h in place. tokens: current ids; prev_ctx: last 2 tokens
-static int ple_forward(qmodel *m, qlayer *l, float *h, const int64_t *tokens,
-                       int n, const int64_t *prev_ctx, float *scratch, err_t *err) {
+typedef struct {
+    qmodel *m;
+    int64_t *gids;
+    size_t count;
+    float *rows;
+    int status, running;
+    err_t err;
+    pthread_t thread;
+} ple_fetch;
+
+static void *ple_fetch_main(void *arg) {
+    ple_fetch *f = arg;
+    f->status = ple_rows_load(f->m, f->gids, f->count, f->rows, &f->err);
+    return NULL;
+}
+
+// embedding rows depend only on token ids, so read them while earlier layers run
+static int ple_fetch_start(ple_fetch *f, qmodel *m, qlayer *l, const int64_t *tokens, size_t n,
+                           err_t *err) {
+    qcfg *c = &m->cfg;
+    int ctx_len = c->ngram_size - 1, heads = ctx_len * c->heads_per_ngram;
+    int64_t *hist = xmalloc((ctx_len + n) * sizeof(int64_t));
+    for (int i = 0; i < ctx_len; i++) hist[i] = l->has_prev ? l->prev_ctx[i] : c->eos_token_id;
+    memcpy(hist + ctx_len, tokens, n * sizeof(int64_t));
+    memcpy(l->prev_ctx, hist + n, (size_t)ctx_len * sizeof(int64_t));
+    l->has_prev = 1;
+    ngram_geo g = {.ngram_size = c->ngram_size, .heads_per_ngram = c->heads_per_ngram,
+                   .ngram_heads = heads, .vocab_size = c->vocab_size,
+                   .eos_token_id = c->eos_token_id};
+    memcpy(g.sizes, m->ng_sizes, (size_t)heads * sizeof(int64_t));
+    memcpy(g.offsets, m->ng_offsets, (size_t)heads * sizeof(int64_t));
+    memcpy(g.multipliers, m->ng_mult, (size_t)g.ngram_size * sizeof(int64_t));
+    *f = (ple_fetch){.m = m, .count = n * heads};
+    f->gids = xmalloc((ctx_len + n) * heads * sizeof(int64_t));
+    ngram_indices(&g, hist, ctx_len + n, f->gids);
+    memmove(f->gids, f->gids + (size_t)ctx_len * heads, f->count * sizeof(int64_t));
+    free(hist);
+    f->rows = xmalloc(n * c->ple_embed_dim * sizeof(float));
+    int rc = pthread_create(&f->thread, NULL, ple_fetch_main, f);
+    f->running = rc == 0;
+    if (rc) err_set(err, "cannot start PLE reader: %s", strerror(rc));
+    return rc ? -1 : 0;
+}
+
+static int ple_fetch_wait(ple_fetch *f, err_t *err) {
+    if (!f->running) return f->status;
+    double started = now_s();
+    pthread_join(f->thread, NULL);
+    f->m->stats.ple_wait_seconds += now_s() - started;
+    f->running = 0;
+    if (f->status) *err = f->err;
+    return f->status;
+}
+
+// adds the per layer embedding to h in place
+static void ple_forward(qmodel *m, qlayer *l, float *h, const float *emb, int n, float *scratch) {
     qcfg *c = &m->cfg;
     int d = c->hidden_size;
     int hc = c->hc_count;
     int hc_dim = hc * d;
-    // build history: prev_ctx (2) + tokens
-    int ctx_len = c->ngram_size - 1;
-    int64_t *hist = xmalloc((size_t)(ctx_len + n) * sizeof(int64_t));
-    for (int i = 0; i < ctx_len; i++) hist[i] = prev_ctx[i];
-    memcpy(hist + ctx_len, tokens, (size_t)n * sizeof(int64_t));
-    // compute gids for the last n positions
-    int64_t *gids = xmalloc((size_t)(ctx_len + n) * ((c->ngram_size - 1) * c->heads_per_ngram) * sizeof(int64_t));
-    {
-        ngram_geo g;
-        memset(&g, 0, sizeof(g));
-        g.ngram_size = c->ngram_size;
-        g.heads_per_ngram = c->heads_per_ngram;
-        g.ngram_heads = (c->ngram_size - 1) * c->heads_per_ngram;
-        g.vocab_size = c->vocab_size;
-        g.eos_token_id = c->eos_token_id;
-        memcpy(g.sizes, m->ng_sizes, (size_t)g.ngram_heads * sizeof(int64_t));
-        memcpy(g.offsets, m->ng_offsets, (size_t)g.ngram_heads * sizeof(int64_t));
-        memcpy(g.multipliers, m->ng_mult, (size_t)g.ngram_size * sizeof(int64_t));
-        ngram_indices(&g, hist, (size_t)(ctx_len + n), gids);
-        // take last n positions
-        memmove(gids, gids + (size_t)ctx_len * g.ngram_heads, (size_t)n * g.ngram_heads * sizeof(int64_t));
-        {
-            const char *dd = getenv("QWEN_DUMP_DIR");
-            if (dd) {
-                char path[1024];
-                snprintf(path, sizeof(path), "%s/ple_gids_n%zu.bin", dd, (size_t)n);
-                FILE *f = fopen(path, "wb");
-                if (f) {
-                    fwrite(gids, sizeof(int64_t), (size_t)n * g.ngram_heads, f);
-                    fclose(f);
-                }
-            }
-        }
-    }
-    // gather rows -> emb [n, nhead * row_width] = [n, ple_embed_dim]
-    int nhead = (c->ngram_size - 1) * c->heads_per_ngram;
-    float *emb = scratch;
-    float *key = emb + (size_t)n * c->ple_embed_dim;           // [n, hc_dim]
+    float *key = scratch;                                      // [n, hc_dim]
     float *value = key + (size_t)n * hc_dim;                   // [n, d]
     float *query = value + (size_t)n * d;                      // [n, hc_dim]
     float *gated = query + (size_t)n * hc_dim;                 // [n, hc_dim]
     float *conv_in = gated + (size_t)n * hc_dim;               // [ple_state_len + n, hc_dim]
-    if (ple_rows_load(m, gids, (size_t)n * nhead, emb, err) != 0) {
-        free(hist);
-        free(gids);
-        return -1;
-    }
     {
         const char *dd = getenv("QWEN_DUMP_DIR");
         if (dd) {
@@ -1517,38 +1600,24 @@ static int ple_forward(qmodel *m, qlayer *l, float *h, const int64_t *tokens,
         kernel_conv1d_depthwise(conv_in, (size_t)(state_len + n), (size_t)hc_dim,
                                 l->ple_conv1d->bf16,
                                 (size_t)c->ple_conv_kernel_size, (size_t)c->ngram_size,
-                                conv_out);
-        // conv_out[t] = input[t - (k-1)*d]; want outputs for the last n input rows
-        memmove(conv_out, conv_out + (size_t)(state_len) * hc_dim, (size_t)n * hc_dim * sizeof(float));
+                                (size_t)state_len, conv_out);
         kernel_silu(conv_out, (size_t)n * hc_dim, conv_out);
         
-        float *ple_delta = xmalloc((size_t)n * hc_dim * sizeof(float));
-        for (int t = 0; t < n; t++) {
-            for (int i = 0; i < hc_dim; i++) {
-                float d = gated[(size_t)t * hc_dim + i] + conv_out[(size_t)t * hc_dim + i];
-                ple_delta[(size_t)t * hc_dim + i] = d;
-                h[(size_t)t * hc_dim + i] += d;
-            }
-            (void)0;
-        }
-        
-        free(ple_delta);
+        for (size_t i = 0; i < (size_t)n * hc_dim; i++) h[i] += gated[i] + conv_out[i];
     }
-    free(hist);
-    free(gids);
-    return 0;
 }
 
 // ---------------------------------------------------------------------------
 // forward
 
 int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
-                  float *logits, err_t *err) {
+                  size_t keep, float *logits, err_t *err) {
     qcfg *c = &m->cfg;
     if (n < 1) {
         err_set(err, "model_forward: empty input");
         return -1;
     }
+    if (keep > n) keep = n;
     if (decode && n != 1) {
         err_set(err, "model_forward: decode expects one token");
         return -1;
@@ -1563,21 +1632,14 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
     size_t max_fn_scratch = 0; // per-layer function scratch (attention/deltanet/ple/gr)
     {
         // attention
-        size_t need = (size_t)n * (c->indexer_n_heads * c->indexer_head_dim + c->indexer_head_dim) +
-                      (size_t)n * c->num_attn_heads * c->head_dim * 2 +
-                      (size_t)n * c->num_kv_heads * c->head_dim * 2 +
-                      (size_t)n * c->num_attn_heads * QMODEL_KV_CAP +
-                      (size_t)n * c->num_attn_heads * c->head_dim +
-                      (size_t)n * c->num_kv_heads * c->head_dim +
-                      (size_t)n * 2 * c->indexer_head_dim;
+        size_t need = (size_t)n * ((2 * c->indexer_n_heads + 1) * c->indexer_head_dim +
+                                   5 * c->num_attn_heads * c->head_dim);
         if (need > max_fn_scratch) max_fn_scratch = need;
         // deltanet
         int conv_dim = 2 * c->linear_num_key_heads * c->linear_key_head_dim +
                        c->linear_num_value_heads * c->linear_value_head_dim;
         need = (size_t)n * (3 * conv_dim + c->linear_num_value_heads * c->linear_value_head_dim +
-                            2 * c->linear_num_value_heads +
-                            c->linear_num_value_heads * c->linear_value_head_dim * c->linear_key_head_dim +
-                            c->linear_num_value_heads) +
+                            3 * c->linear_num_value_heads) +
                (size_t)(c->linear_conv_kernel_dim - 1) * conv_dim +
                (size_t)n * d;
         if (need > max_fn_scratch) max_fn_scratch = need;
@@ -1598,6 +1660,7 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
     size_t scratch_bytes = (size_t)n * hc_dim * 2 + max_fn_scratch + (size_t)n * 1024;
     float *scratch = xmalloc(scratch_bytes * sizeof(float));
     int status = -1;
+    ple_fetch fetch = {0};
     // embed: gather + dequant
     float *h = scratch; // [n, hc_dim]
     float *h2 = h + (size_t)n * hc_dim;
@@ -1640,28 +1703,14 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
     }
     // per layer
     
+    if (ple_fetch_start(&fetch, m, &m->layers[c->ple_layer], tokens, n, err) != 0) goto out;
     float *fn_scratch = h2 + (size_t)n * hc_dim;
     for (int i = 0; i < c->n_layers; i++) {
         qlayer *l = &m->layers[i];
-        int offset = l->kv_len;
         // ple first
         if (i == c->ple_layer) {
-            int64_t prev[2] = {c->eos_token_id, c->eos_token_id};
-            if (l->has_prev) {
-                prev[0] = l->prev_ctx[0];
-                prev[1] = l->prev_ctx[1];
-            }
-            if (ple_forward(m, l, h, tokens, (int)n, prev, fn_scratch, err) != 0) goto out;
-            
-            // update prev ctx
-            if (!decode) {
-                l->prev_ctx[0] = tokens[n - 2];
-                l->prev_ctx[1] = tokens[n - 1];
-            } else {
-                l->prev_ctx[0] = l->prev_ctx[1];
-                l->prev_ctx[1] = tokens[0];
-            }
-            l->has_prev = 1;
+            if (ple_fetch_wait(&fetch, err) != 0) goto out;
+            ple_forward(m, l, h, fetch.rows, (int)n, fn_scratch);
         }
         // attention / deltanet with hyper connections
         float *mixed = h2;               // [n, d]
@@ -1681,7 +1730,7 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
         }
         
         if (c->layer_types[i] == 1) {
-            attention_forward(m, l, mixed, (int)n, offset, attn_out, fn_scratch);
+            attention_forward(m, l, mixed, (int)n, attn_out, fn_scratch);
         } else {
             
             deltanet_forward(m, l, mixed, (int)n, attn_out, fn_scratch);
@@ -1709,7 +1758,7 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
         
         gated_residual(h, l->mh_norm, l->mh_down, l->mh_up, l->mh_inject, hc, d,
                        c->hc_lowrank, (int)n, mixed, inject, fn_scratch);
-        if (moe_forward(m, l, mixed, (int)n, attn_out, fn_scratch, err) != 0) goto out;
+        if (moe_forward(m, l, mixed, h, (int)n, attn_out, fn_scratch, err) != 0) goto out;
         if (dump_dir) {
             char path[1024];
             snprintf(path, sizeof(path), "%s/moe_%02d_n%zu.bin", dump_dir, i, n);
@@ -1740,23 +1789,26 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
         }
     }
     // final mixer (no inject)
-    gated_residual(h, m->mix_norm, m->mix_down, m->mix_up, NULL, hc, d,
-                   c->hc_lowrank, (int)n, h2, NULL, fn_scratch);
+    gated_residual(h + (n - keep) * hc_dim, m->mix_norm, m->mix_down, m->mix_up, NULL, hc, d,
+                   c->hc_lowrank, (int)keep, h2, NULL, fn_scratch);
     if (dump_dir) {
         char path[1024];
         snprintf(path, sizeof(path), "%s/layer_final_n%zu.bin", dump_dir, n);
         FILE *f = fopen(path, "wb");
         if (f) {
-            fwrite(h2, sizeof(float), (size_t)n * d, f);
+            fwrite(h2, sizeof(float), keep * d, f);
             fclose(f);
         }
     }
     // lm_head
-    linear_forward(m->lm_head, (int)n, (int)c->vocab_size, d, h2, logits, 64);
+    linear_forward(m->lm_head, (int)keep, (int)c->vocab_size, d, h2, logits, 64);
     if (decode) m->stats.decode_calls++;
     else m->stats.prefill_calls++;
     status = 0;
 out:
+    if (fetch.running) pthread_join(fetch.thread, NULL);
+    free(fetch.gids);
+    free(fetch.rows);
     free(scratch);
     m->stats.forward_seconds += now_s() - t0;
     return status;
@@ -1803,9 +1855,17 @@ qmodel *model_load(const char *dir, int io_workers, uint64_t expert_budget,
             goto fail;
         }
     }
-    cache_init(&m->expert_cache, expert_budget, CACHE_POLICY_ADAPTIVE, c->num_layers);
-    cache_init(&m->ple_cache, ple_budget, CACHE_POLICY_ADAPTIVE, 0);
+    cache_init(&m->expert_cache, expert_budget, CACHE_POLICY_SCORE, 0);
+    cache_init(&m->ple_cache, ple_budget, CACHE_POLICY_LRU, 0);
     m->expert_cache.free_value = free;
+    m->prefetch = 6;
+    m->guess = xmalloc((size_t)LOOKAHEAD_ROWS * c->num_experts * sizeof(float));
+    m->guess_layer = -1;
+    m->guess_bias = xcalloc((size_t)c->n_layers * c->num_experts, sizeof(float));
+    m->guess_seen = xcalloc((size_t)c->n_layers, sizeof(int64_t));
+    m->route_clock = xcalloc((size_t)c->n_layers, sizeof(double));
+    m->expert_heat = xmalloc((size_t)c->n_layers * c->num_experts * sizeof(double));
+    for (size_t i = 0; i < (size_t)c->n_layers * c->num_experts; i++) m->expert_heat[i] = -INFINITY;
     m->ple_cache.free_value = free;
     // dense weights
     {
@@ -1859,9 +1919,6 @@ qmodel *model_load(const char *dir, int io_workers, uint64_t expert_budget,
             l->o_proj = mw_find(&m->mw, qn);
             snprintf(qn, sizeof(qn), "model.layers.%d.self_attn.indexer.index_qk_proj.weight", i);
             l->idx_qk = mw_find(&m->mw, qn);
-            l->k_cache = xcalloc(QMODEL_KV_CAP * c->num_kv_heads * c->head_dim, sizeof(float));
-            l->v_cache = xcalloc(QMODEL_KV_CAP * c->num_kv_heads * c->head_dim, sizeof(float));
-            l->idx_keys = xcalloc(QMODEL_KV_CAP * c->indexer_head_dim, sizeof(float));
         } else {
             snprintf(nm, sizeof(nm), "model.layers.%d.linear_attn.in_proj_qkv.weight", i);
             if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
@@ -1921,6 +1978,7 @@ qmodel *model_load(const char *dir, int io_workers, uint64_t expert_budget,
         l->sh_d = mw_find(&m->mw, qn);
         snprintf(qn, sizeof(qn), "model.layers.%d.mlp.shared_expert_gate.weight", i);
         l->sh_gate = mw_find(&m->mw, qn);
+        if (expert_layout_init(m, i, &l->experts, err) != 0) goto fail;
         // hyper connections
         snprintf(nm, sizeof(nm), "model.layers.%d.attn_hyper_connection.hc_norm.weight", i);
         if (mw_load_f32(&l->ah_norm, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;

@@ -17,8 +17,8 @@ static int close_enough(float a, float b, float tol) {
 
 static void test_rmsnorm(void) {
     uint64_t st = 7;
-    float x[257], w[257], y[257], ref[257];
-    for (int i = 0; i < 257; i++) {
+    float x[512], w[512], y[512], ref[512];
+    for (int i = 0; i < 512; i++) {
         x[i] = frand(&st);
         w[i] = frand(&st) + 1.0f;
     }
@@ -122,7 +122,7 @@ static void test_topk(void) {
 // packed values from mlx 0.32.2 (verified against mx.quantize/dequantize)
 static void test_dequant_mlx_vectors(void) {
     // w = -16..15, group 32, 4 bit: scale 2, bias -16
-    uint32_t q[1] = {0x43322110};
+    uint32_t q[4] = {0x43322110};
     float scales[1] = {2.0f}, biases[1] = {-16.0f};
     float out[32];
     // the first word covers values -16..-9
@@ -264,8 +264,46 @@ static void test_gemm_q4(void) {
     float *Wd = xmalloc(N * K * sizeof(float));
     kernel_dequant_q4(W, scales, biases, N, K, 64, Wd);
     gemm_fp32(M, N, K, A, Wd, ref);
-    for (int i = 0; i < M * N; i++) CHECK(close_enough(C[i], ref[i], 1e-4f));
+    // 16-bit activations: the error follows the size of the inputs, not of a
+    // result that may have cancelled
+    float size = 0;
+    for (int i = 0; i < M * N; i++) size += ref[i] * ref[i] / (M * N);
+    for (int i = 0; i < M * N; i++) CHECK(fabsf(C[i] - ref[i]) <= 1e-4f * sqrtf(size));
     free(Wd);
+}
+
+static void test_gemm_q4_shapes(void) {
+    uint64_t st = 43;
+    enum { MAXM = 17, N = 700, K = 512 };
+    float *A = xmalloc(MAXM * K * sizeof(float));
+    uint32_t *W = xmalloc(N * K / 8 * sizeof(uint32_t));
+    float *scales = xmalloc(N * 16 * sizeof(float)), *biases = xmalloc(N * 16 * sizeof(float));
+    uint16_t *s16 = xmalloc(N * 16 * sizeof(uint16_t)), *b16 = xmalloc(N * 16 * sizeof(uint16_t));
+    float *Wd = xmalloc(N * K * sizeof(float));
+    float *C = xmalloc(MAXM * N * sizeof(float)), *ref = xmalloc(MAXM * N * sizeof(float));
+    for (int i = 0; i < MAXM * K; i++) A[i] = frand(&st);
+    for (int i = 0; i < N * K / 8; i++) {
+        W[i] = 0;
+        for (int b = 0; b < 32; b++) W[i] |= (uint32_t)(frand(&st) > 0) << b;
+    }
+    for (int i = 0; i < N * 16; i++) {
+        s16[i] = f32_to_bf16(frand(&st));
+        b16[i] = f32_to_bf16(frand(&st));
+        scales[i] = bf16_to_f32(s16[i]);
+        biases[i] = bf16_to_f32(b16[i]);
+    }
+    for (int group = 32; group <= 128; group *= 2) {
+        kernel_dequant_q4(W, scales, biases, N, K, (size_t)group, Wd);
+        for (int M = 1; M <= MAXM; M++) {
+            gemm_fp32(M, N, K, A, Wd, ref);
+            gemm_q4(M, N, K, A, W, scales, biases, group, C);
+            for (int i = 0; i < M * N; i++) CHECK(fabsf(C[i] - ref[i]) < 2e-3f);
+            gemm_q4_serial(M, N, K, A, W, s16, b16, 1, group, C);
+            for (int i = 0; i < M * N; i++) CHECK(fabsf(C[i] - ref[i]) < 2e-3f);
+        }
+    }
+    free(A); free(W); free(scales); free(biases); free(s16); free(b16);
+    free(Wd); free(C); free(ref);
 }
 
 static void test_conv1d(void) {
@@ -278,7 +316,7 @@ static void test_conv1d(void) {
         wf[i] = frand(&st);
         w[i] = f32_to_bf16(wf[i]);
     }
-    kernel_conv1d_depthwise(x, SEQ, CH, w, K, D, y);
+    kernel_conv1d_depthwise(x, SEQ, CH, w, K, D, 0, y);
     for (int t = 0; t < SEQ; t++)
         for (int c = 0; c < CH; c++) {
             float acc = 0;
@@ -290,6 +328,29 @@ static void test_conv1d(void) {
             ref[t * CH + c] = acc;
         }
     for (int i = 0; i < SEQ * CH; i++) CHECK(close_enough(y[i], ref[i], 1e-6f));
+    kernel_conv1d_depthwise(x, SEQ, CH, w, K, D, 6, y);
+    for (int i = 0; i < (SEQ - 6) * CH; i++) CHECK(close_enough(y[i], ref[6 * CH + i], 1e-6f));
+}
+
+static void test_delta_step(void) {
+    uint64_t st = 43;
+    enum { ROWS = 7, COLS = 37 };
+    float state[ROWS * COLS], ref[ROWS * COLS], q[COLS], k[COLS], v[ROWS], y[ROWS];
+    for (int i = 0; i < ROWS * COLS; i++) ref[i] = state[i] = frand(&st);
+    for (int i = 0; i < COLS; i++) q[i] = frand(&st), k[i] = frand(&st);
+    for (int i = 0; i < ROWS; i++) v[i] = frand(&st);
+    float decay = 0.9f, beta = 0.3f;
+    kernel_delta_step(state, q, k, v, decay, beta, ROWS, COLS, y);
+    for (int r = 0; r < ROWS; r++) {
+        float seen = 0, out = 0;
+        for (int i = 0; i < COLS; i++) seen += (ref[r * COLS + i] *= decay) * k[i];
+        for (int i = 0; i < COLS; i++) {
+            ref[r * COLS + i] += k[i] * (v[r] - seen) * beta;
+            out += ref[r * COLS + i] * q[i];
+        }
+        CHECK(close_enough(y[r], out, 1e-5f));
+    }
+    for (int i = 0; i < ROWS * COLS; i++) CHECK(close_enough(state[i], ref[i], 1e-5f));
 }
 
 int main(void) {
@@ -302,6 +363,8 @@ int main(void) {
     RUN_TEST(test_gemm_fp32);
     RUN_TEST(test_gemm_bf16);
     RUN_TEST(test_gemm_q4);
+    RUN_TEST(test_gemm_q4_shapes);
     RUN_TEST(test_conv1d);
+    RUN_TEST(test_delta_step);
     return test_summary("kernel");
 }

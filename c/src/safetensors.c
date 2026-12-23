@@ -52,6 +52,7 @@ static int parse_file(st_index *ix, const char *path, int file_idx, err_t *err) 
         err_set(err, "cannot open %s: %s", path, strerror(errno));
         return -1;
     }
+    fcntl(fd, F_RDAHEAD, 0); // rows are scattered, so readahead only wastes bandwidth
     struct stat st;
     if (fstat(fd, &st) != 0) {
         err_set(err, "cannot stat %s: %s", path, strerror(errno));
@@ -283,6 +284,7 @@ int st_index_open(st_index *ix, const char *dir, int io_workers, err_t *err) {
     // sort by name for binary search
     qsort(ix->tensors, ix->ntensors, sizeof(st_tensor), cmp_tensor_name);
     io_pool_init(&ix->pool, io_workers);
+    io_pool_init(&ix->small_pool, SMALL_READ_WORKERS);
     status = 0;
 out:
     closedir(d);
@@ -292,6 +294,7 @@ out:
 
 void st_index_close(st_index *ix) {
     if (ix->pool.nthreads) io_pool_destroy(&ix->pool);
+    if (ix->small_pool.nthreads) io_pool_destroy(&ix->small_pool);
     for (int i = 0; i < ix->nfiles; i++) {
         if (ix->fds[i] >= 0) close(ix->fds[i]);
         free(ix->paths[i]);
@@ -394,6 +397,6 @@ int st_read_rows_async(st_index *ix, st_tensor *t, const int64_t *rows,
     job->rows = rows;
     job->nrows = nrows;
     job->out = out;
-    io_pool_submit(&ix->pool, job);
+    io_pool_submit(nrows * job->row_bytes < SMALL_READ_BYTES ? &ix->small_pool : &ix->pool, job);
     return 0;
 }

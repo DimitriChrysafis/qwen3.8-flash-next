@@ -304,14 +304,14 @@ static int run_forward(qmodel *m, int dump) {
     int64_t vocab = model_vocab(m);
     float *logits = xmalloc((size_t)n * vocab * sizeof(float));
     float *decode = xmalloc((size_t)n * vocab * sizeof(float));
-    if (model_forward(m, ids, n, 0, logits, &err) != 0) {
+    if (model_forward(m, ids, n, 0, n, logits, &err) != 0) {
         fprintf(stderr, "prefill failed: %s\n", err.msg);
         return 1;
     }
     // incremental decode: one token at a time
     model_reset_caches(m);
     for (size_t i = 0; i < n; i++) {
-        if (model_forward(m, &ids[i], 1, 1, decode + i * vocab, &err) != 0) {
+        if (model_forward(m, &ids[i], 1, 1, 1, decode + i * vocab, &err) != 0) {
             fprintf(stderr, "decode %zu failed: %s\n", i, err.msg);
             return 1;
         }

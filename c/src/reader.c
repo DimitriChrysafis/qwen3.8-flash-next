@@ -193,6 +193,13 @@ int io_job_wait(io_job *job) {
     return job->status;
 }
 
+int io_job_done(io_job *job) {
+    pthread_mutex_lock(&job->lock);
+    int done = job->done;
+    pthread_mutex_unlock(&job->lock);
+    return done;
+}
+
 void io_pool_destroy(io_pool *p) {
     pthread_mutex_lock(&p->lock);
     p->stop = 1;

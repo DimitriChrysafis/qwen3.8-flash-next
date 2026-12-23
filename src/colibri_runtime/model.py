@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -11,7 +12,7 @@ from mlx_lm.models.base import BaseModelArgs, create_attention_mask, scaled_dot_
 from mlx_lm.models.cache import ArraysCache, KVCache, _BaseCache
 from mlx_lm.models.gated_delta import gated_delta_update
 
-from .streaming import ExpertStore, PLEStore
+from .streaming import ExpertStore, PLEStore, mix_experts
 
 
 def _first_eos_token(eos_token_id: int | list[int]) -> int:
@@ -200,19 +201,10 @@ class RMSNormGated(nn.Module):
         return (act(gate.astype(mx.float32)) * out.astype(mx.float32)).astype(x.dtype)
 
 
-def _rope_partial(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
-    d = cos.shape[-1]
-    cos, sin = cos.astype(x.dtype), sin.astype(x.dtype)
-    xr, xp = x[..., :d], x[..., d:]
-    half = d // 2
-    rot = mx.concatenate([-xr[..., half:], xr[..., :half]], axis=-1)
-    xr = xr * cos + rot * sin
-    return mx.concatenate([xr, xp], axis=-1) if xp.shape[-1] else xr
-
-
 def _l2norm(x: mx.array, eps: float = 1e-6) -> mx.array:
-    xf = x.astype(mx.float32)
-    return (xf * mx.rsqrt((xf * xf).sum(-1, keepdims=True) + eps)).astype(x.dtype)
+    size = x.shape[-1]
+    unit = mx.fast.rms_norm(x, None, eps / size)
+    return (unit.astype(mx.float32) * size**-0.5).astype(x.dtype)
 
 
 class RotaryEmbedding:
@@ -221,12 +213,15 @@ class RotaryEmbedding:
             raise ValueError("rotary dimension must be a positive even number")
         if base <= 0:
             raise ValueError("rotary base must be positive")
-        self.inv_freq = base ** (-mx.arange(0, dim, 2, dtype=mx.float32) / dim)
+        self.dim, self.base = dim, base
 
-    def __call__(self, positions: mx.array) -> tuple[mx.array, mx.array]:
-        freqs = positions.astype(mx.float32)[..., None] * self.inv_freq
-        emb = mx.concatenate([freqs, freqs], axis=-1)
-        return mx.cos(emb), mx.sin(emb)
+    def __call__(self, x: mx.array, offset: int, scale: int = 1) -> mx.array:
+        return mx.fast.rope(
+            x, self.dim, traditional=False, base=self.base, scale=scale, offset=offset
+        )
+
+
+ATTENTION_CHUNK = 1024
 
 
 class QSAIndexer(nn.Module):
@@ -251,47 +246,55 @@ class QSAIndexer(nn.Module):
         self.q_layernorm = RMSNorm(self.head_dim, eps=args.rms_norm_eps)
         self.k_layernorm = RMSNorm(self.head_dim, eps=args.rms_norm_eps)
 
+    def _pool(self, raw, first, rope):
+        bsz, tokens, _ = raw.shape
+        blocks = raw.reshape(bsz, tokens // self.compress_ratio, self.compress_ratio, -1)
+        pooled = self.k_layernorm(blocks.astype(mx.float32).mean(2).astype(raw.dtype))
+        return rope(pooled, first, self.compress_ratio)
+
     def __call__(self, x, rope, cache, offset):
         bsz, seq, _ = x.shape
         qk = self.index_qk_proj(x)
         split = self.n_heads * self.head_dim
-        q = qk[..., :split].reshape(bsz, seq, self.n_heads, self.head_dim)
-        raw_k = qk[..., split:].reshape(bsz, seq, self.head_dim)
-        if cache is not None:
-            raw_k = cache.update(raw_k)
-        kv_len = raw_k.shape[1]
-        if kv_len <= self.token_budget:
+        cache = _IndexerCache() if cache is None else cache
+        cache.update(qk[..., split:], self.compress_ratio, lambda *new: self._pool(*new, rope))
+        if offset + seq <= self.token_budget:
             return None
-        n_blocks = kv_len // self.compress_ratio
-        pooled = raw_k[:, : n_blocks * self.compress_ratio].reshape(
-            bsz, n_blocks, self.compress_ratio, self.head_dim
-        )
-        pooled = self.k_layernorm(pooled.astype(mx.float32).mean(2).astype(raw_k.dtype))
-        starts = mx.arange(n_blocks) * self.compress_ratio
-        cos, sin = rope(starts[None])
-        pooled = _rope_partial(pooled, cos, sin)
-        q_pos = mx.arange(offset, offset + seq)
-        cos, sin = rope(q_pos[None])
-        q = _rope_partial(self.q_layernorm(q), cos[:, :, None], sin[:, :, None])
-        scores = mx.einsum("bshd,bnd->bsnh", q.astype(mx.float32), pooled.astype(mx.float32))
+        q = qk[..., :split].reshape(bsz, seq, self.n_heads, self.head_dim)
+        q = rope(self.q_layernorm(q).transpose(0, 2, 1, 3), offset)
+        return q.astype(mx.float32), cache.pooled.astype(mx.float32)
+
+    def _top(self, q, pooled, visible=None):
+        scores = mx.einsum("bhsd,bnd->bsnh", q, pooled)
         scores = mx.maximum(scores, 0).sum(-1) / math.sqrt(self.head_dim)
-        block_end = starts + self.compress_ratio - 1
-        visible = block_end[None, None] <= q_pos[None, :, None]
-        scores = mx.where(visible, scores, -mx.inf)
-        k = min(self.block_topk, n_blocks)
-        top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
-        keep_block = mx.zeros((bsz, seq, n_blocks + 1), dtype=mx.bool_)
+        if visible is not None:
+            scores = mx.where(visible, scores, -mx.inf)
+        k = min(self.block_topk, pooled.shape[1])
+        return mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
+
+    def positions(self, q, pooled, kv_len):
+        blocks = mx.sort(self._top(q, pooled).reshape(-1))
+        tokens = blocks[:, None] * self.compress_ratio + mx.arange(self.compress_ratio)
+        tail = mx.arange(pooled.shape[1] * self.compress_ratio, kv_len)
+        return mx.concatenate([tokens.reshape(-1).astype(tail.dtype), tail])
+
+    def mask(self, q, pooled, first, kv_len):
+        bsz, _, seq, _ = q.shape
+        n_blocks = kv_len // self.compress_ratio
+        key_pos = mx.arange(kv_len)[None, None]
+        q_pos = mx.arange(first, first + seq)[None, :, None]
+        block_end = (mx.arange(n_blocks) + 1) * self.compress_ratio - 1
+        visible = block_end[None, None] <= q_pos
+        top = self._top(q, pooled[:, :n_blocks], visible)
         top = mx.where(mx.take_along_axis(visible, top, -1), top, n_blocks)
-        keep_block = mx.put_along_axis(keep_block, top, mx.array(True), -1)[..., :n_blocks]
-        keep = mx.repeat(keep_block, self.compress_ratio, -1)
-        tail = kv_len - n_blocks * self.compress_ratio
+        keep = mx.zeros((bsz, seq, n_blocks + 1), dtype=mx.bool_)
+        keep = mx.put_along_axis(keep, top, mx.array(True), -1)[..., :n_blocks]
+        keep = mx.repeat(keep, self.compress_ratio, -1)
+        tail = kv_len - keep.shape[-1]
         if tail:
             keep = mx.concatenate([keep, mx.zeros((bsz, seq, tail), dtype=mx.bool_)], -1)
-        key_pos = mx.arange(kv_len)[None, None]
-        qp = q_pos[None, :, None]
-        own_start = ((qp + 1) // self.compress_ratio) * self.compress_ratio
-        own_tail = (key_pos >= own_start) & (key_pos <= qp)
-        return ((keep | own_tail) & (key_pos <= qp))[:, None]
+        own_start = ((q_pos + 1) // self.compress_ratio) * self.compress_ratio
+        return ((keep | (key_pos >= own_start)) & (key_pos <= q_pos))[:, None]
 
 
 class Attention(nn.Module):
@@ -313,28 +316,42 @@ class Attention(nn.Module):
     def __call__(self, x, rope, mask, cache, idx_cache):
         bsz, seq, _ = x.shape
         offset = cache.offset if cache is not None else 0
-        sparse = self.indexer(x, rope, idx_cache, offset)
+        index = self.indexer(x, rope, idx_cache, offset)
         q, gate = mx.split(self.q_proj(x).reshape(bsz, seq, self.n_heads, -1), 2, -1)
         gate = gate.reshape(bsz, seq, -1)
         q = self.q_norm(q).transpose(0, 2, 1, 3)
         k = self.k_norm(self.k_proj(x).reshape(bsz, seq, self.n_kv_heads, -1)).transpose(0, 2, 1, 3)
         v = self.v_proj(x).reshape(bsz, seq, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-        cos, sin = rope(mx.arange(offset, offset + seq)[None])
-        q = _rope_partial(q, cos[:, None], sin[:, None])
-        k = _rope_partial(k, cos[:, None], sin[:, None])
+        q, k = rope(q, offset), rope(k, offset)
         if cache is not None:
             k, v = cache.update_and_fetch(k, v)
-        if sparse is not None:
-            if mask is None or isinstance(mask, str):
-                mask = sparse
-            elif mask.dtype == mx.bool_:
-                mask = mask & sparse
-            else:
-                neg = mx.finfo(q.dtype).min
-                mask = mask + mx.where(sparse, mx.array(0, q.dtype), mx.array(neg, q.dtype))
-        out = scaled_dot_product_attention(q, k, v, cache=cache, scale=self.scale, mask=mask)
+        if index is None:
+            out = scaled_dot_product_attention(q, k, v, cache=cache, scale=self.scale, mask=mask)
+        elif bsz == seq == 1:
+            chosen = self.indexer.positions(*index, k.shape[2])
+            k, v = mx.take(k, chosen, axis=2), mx.take(v, chosen, axis=2)
+            out = scaled_dot_product_attention(q, k, v, cache=cache, scale=self.scale, mask=None)
+        else:
+            out = self._sparse_attention(q, k, v, index, offset)
+        if idx_cache is not None:
+            out = mx.depends(out, idx_cache.state)
         out = out.transpose(0, 2, 1, 3).reshape(bsz, seq, -1)
         return self.o_proj(out * mx.sigmoid(gate))
+
+    def _sparse_attention(self, q, k, v, index, offset):
+        index_q, pooled = index
+        out = []
+        for start in range(0, q.shape[2], ATTENTION_CHUNK):
+            part = q[:, :, start : start + ATTENTION_CHUNK]
+            end = offset + start + part.shape[2]
+            chunk_q = index_q[:, :, start : start + ATTENTION_CHUNK]
+            allowed = self.indexer.mask(chunk_q, pooled, offset + start, end)
+            out.append(
+                mx.fast.scaled_dot_product_attention(
+                    part, k[:, :, :end], v[:, :, :end], scale=self.scale, mask=allowed
+                )
+            )
+        return mx.concatenate(out, axis=2)
 
 
 class GatedDeltaNet(nn.Module):
@@ -363,25 +380,18 @@ class GatedDeltaNet(nn.Module):
         self.norm = RMSNormGated(self.dv, args.rms_norm_eps, args.output_gate_type)
         self.out_proj = nn.Linear(self.value_dim, d, bias=False)
 
-    def __call__(self, x, cache):
+    def step(self, x, state, recurrent):
         bsz, seq, _ = x.shape
         mixed = self.in_proj_qkv(x)
         z = self.in_proj_z(x).reshape(bsz, seq, self.n_v, self.dv)
         b, a = self.in_proj_b(x), self.in_proj_a(x)
-        state = (
-            cache[0]
-            if cache is not None and cache[0] is not None
-            else mx.zeros((bsz, self.conv_kernel_size - 1, self.conv_dim), dtype=x.dtype)
-        )
         conv_input = mx.concatenate([state, mixed], 1)
-        if cache is not None:
-            cache[0] = mx.contiguous(conv_input[:, -(self.conv_kernel_size - 1) :])
+        state = mx.contiguous(conv_input[:, -(self.conv_kernel_size - 1) :])
         conv = nn.silu(self.conv1d(conv_input))
         q, k, v = mx.split(conv, [self.key_dim, 2 * self.key_dim], -1)
         q = _l2norm(q.reshape(bsz, seq, self.n_k, self.dk)) * self.dk**-0.5
         k = _l2norm(k.reshape(bsz, seq, self.n_k, self.dk))
         v = v.reshape(bsz, seq, self.n_v, self.dv)
-        recurrent = cache[1] if cache is not None else None
         out, recurrent = gated_delta_update(
             q,
             k,
@@ -394,10 +404,17 @@ class GatedDeltaNet(nn.Module):
             None,
             use_kernel=not self.training and self.dk >= 32,
         )
+        return self.out_proj(self.norm(out, z).reshape(bsz, seq, -1)), state, recurrent
+
+    def __call__(self, x, cache):
+        state = cache[0] if cache is not None else None
+        if state is None:
+            state = mx.zeros((x.shape[0], self.conv_kernel_size - 1, self.conv_dim), dtype=x.dtype)
+        out, state, recurrent = self.step(x, state, cache[1] if cache is not None else None)
         if cache is not None:
-            cache[1] = recurrent
-            cache.advance(seq)
-        return self.out_proj(self.norm(out, z).reshape(bsz, seq, -1))
+            cache[0], cache[1] = state, recurrent
+            cache.advance(x.shape[1])
+        return out
 
 
 class MLP(nn.Module):
@@ -422,72 +439,67 @@ class StreamedSparseMoeBlock(nn.Module):
         self.gate = nn.Linear(args.hidden_size, args.num_experts, bias=False)
         self.shared_expert = MLP(args.hidden_size, args.shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(args.hidden_size, 1, bias=False)
+        self._compiled_route = mx.compile(self._route)
 
-    def __call__(self, x):
+    def _route(self, x):
         logits = self.gate(x.astype(mx.float32))
         idx = mx.argpartition(-logits, self.top_k - 1, -1)[..., : self.top_k]
         weights = mx.softmax(mx.take_along_axis(logits, idx, -1), -1, precise=True)
         shared = mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
-        mx.async_eval(shared)
-        mx.eval(idx, weights)
-        idx_np = np.asarray(idx).reshape(-1, self.top_k)
-        flat_x = x.reshape(-1, x.shape[-1])
-        n_tokens = flat_x.shape[0]
-        if n_tokens == 1:
-            row_ids = idx_np[0].tolist()
-            unique_ids = list(dict.fromkeys(row_ids))
-            self.store.prepare(self.layer_idx, unique_ids)
-            self.store.on_block_enter(self.layer_idx, x)
-            slot_map: dict[int, list[int]] = {}
-            for slot, eid in enumerate(row_ids):
-                slot_map.setdefault(eid, []).append(slot)
-            slot_outputs: list[mx.array | None] = [None] * self.top_k
-            for expert_id, expert_slice in self.store.iter_ready(self.layer_idx, unique_ids):
-                result = expert_slice(flat_x).astype(x.dtype)
-                mx.async_eval(result)
-                for slot in slot_map[expert_id]:
-                    slot_outputs[slot] = result
-            stacked = mx.concatenate(slot_outputs, axis=0)
-            routed = (
-                (stacked * weights.reshape(self.top_k, 1)).sum(0, keepdims=True).reshape(x.shape)
-            )
-            self.store.record_route(self.layer_idx, row_ids)
-            self.store.prefetch_predictions(self.layer_idx, unique_ids)
-            return routed + shared
+        return logits, idx, weights, shared
 
-        flat_ids = idx_np.reshape(-1)
-        order = np.argsort(flat_ids, kind="stable")
-        sorted_ids = flat_ids[order]
-        unique_ids_arr, split_idx = np.unique(sorted_ids, return_index=True)
-        unique_ids = unique_ids_arr.tolist()
+    def __call__(self, x):
+        route = self._compiled_route if x.size == x.shape[-1] else self._route
+        logits, idx, weights, shared = route(x)
+        mx.async_eval(idx, weights, logits)
+        self.store.lookahead.start(shared)
+        mx.eval(idx, weights, logits)
+        self.store.fence()
+        routes = np.asarray(idx).reshape(-1, self.top_k)
+        unique_ids = np.unique(routes).tolist()
         self.store.prepare(self.layer_idx, unique_ids)
-        groups: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        ends = list(split_idx[1:]) + [len(order)]
-        for eid, start, end in zip(unique_ids, split_idx, ends, strict=True):
-            pos = order[start:end]
-            groups[eid] = (pos // self.top_k, pos)
-        routed_positions = []
-        routed_results = []
-        for expert_id, expert_slice in self.store.iter_ready(self.layer_idx, unique_ids):
-            tokens, positions = groups[expert_id]
-            selected = mx.take(flat_x, mx.array(tokens), axis=0)
-            result = expert_slice(selected).astype(x.dtype)
-            mx.async_eval(result)
-            routed_positions.append(mx.array(positions))
-            routed_results.append(result)
-        positions = mx.concatenate(routed_positions)
-        results = mx.concatenate(routed_results, axis=0)
-        slots = mx.put_along_axis(
-            mx.zeros((n_tokens * self.top_k, x.shape[-1]), dtype=x.dtype),
-            positions[:, None],
-            results,
-            axis=0,
-        )
-        routed = slots.reshape(n_tokens, self.top_k, -1)
-        routed = (routed * weights.reshape(-1, self.top_k)[..., None]).sum(1).reshape(x.shape)
-        self.store.record_route(self.layer_idx, flat_ids.tolist())
+        self.store.on_block_enter(self.layer_idx, x)
+        self.store.record_route(self.layer_idx, routes)
+        self.store.lookahead.observe(self.layer_idx, logits)
         self.store.prefetch_predictions(self.layer_idx, unique_ids)
-        return routed + shared
+        slots = None
+        if self.store.build_early and len(routes) == 1:
+            slots = self.store.slots_before_read(self.layer_idx, unique_ids)
+        if slots is None:
+            return self._batched(x, routes, unique_ids, weights, shared)
+        slots = np.array(slots)[np.searchsorted(unique_ids, routes[0])]
+        out = self.store.slab.mix(x, slots, weights, shared)
+        self.store.hold(self.layer_idx, unique_ids, [out])
+        return out
+
+    def _batched(self, x, routes, unique_ids, weights, shared):
+        flat_x = x.reshape(-1, x.shape[-1])
+        order = np.argsort(routes, axis=None, kind="stable")
+        starts = np.searchsorted(routes.reshape(-1), unique_ids, sorter=order)
+        counts = np.diff(starts, append=routes.size)
+        lookup = {expert: i for i, expert in enumerate(unique_ids)}
+        positions = []
+        results = []
+        for experts, slots in self.store.iter_ready(self.layer_idx, unique_ids):
+            members = [lookup[expert] for expert in experts]
+            start, count, slots = starts[members], counts[members], np.array(slots)
+            ready = []
+            for bit in range(int(count.max()).bit_length()):
+                size = 1 << bit
+                chosen = np.flatnonzero(count & size)
+                if not chosen.size:
+                    continue
+                offset = start[chosen] + (count[chosen] >> (bit + 1) << (bit + 1))
+                rows = order[offset[:, None] + np.arange(size)]
+                result = self.store.slab(flat_x[mx.array(rows // self.top_k)], slots[chosen])
+                positions.append(rows.reshape(-1))
+                ready.append(result.reshape(-1, x.shape[-1]))
+            self.store.hold(self.layer_idx, experts, ready)
+            mx.async_eval(ready)
+            results.extend(ready)
+        inverse = np.empty(routes.size, dtype=np.int32)
+        inverse[np.concatenate(positions)] = np.arange(routes.size, dtype=np.int32)
+        return mix_experts(mx.concatenate(results)[mx.array(inverse)], weights, shared)
 
 
 class GatedResidual(nn.Module):
@@ -503,8 +515,9 @@ class GatedResidual(nn.Module):
     def __call__(self, hyper):
         normed = self.hc_norm(hyper)
         w = nn.silu(self.input_mix_weight_down(normed) / self.hc)
-        w = mx.sigmoid(self.input_mix_weight_up(w)).reshape(*w.shape[:-1], self.hc, self.d)
-        mixed = (w * normed.reshape(*normed.shape[:-1], self.hc, self.d)).mean(-2)
+        streams = (*hyper.shape[:-1], self.hc, self.d)
+        w = self.input_mix_weight_up(w).reshape(streams)
+        mixed = (mx.sigmoid(w) * normed.reshape(streams) / self.hc).sum(-2)
         if self.block_inject_weight is None:
             return mixed
         inject = 2 * mx.sigmoid(self.block_inject_weight(normed) / self.hc)
@@ -574,38 +587,26 @@ class StreamedNGramEmbedding(nn.Module):
         self.ngram_heads_offsets = mx.array(offsets, dtype=mx.int64)
 
     def _shift_right(self, ids, shift):
-        if shift == 0:
-            return ids
-        bsz, seq = ids.shape
-        pos = mx.arange(seq)
-        prev_incl = mx.cummax(mx.where(ids == self.eos_token_id, pos, -1), axis=1)
-        prev = mx.concatenate([mx.full((bsz, 1), -1, dtype=prev_incl.dtype), prev_incl[:, :-1]], 1)
-        src = pos - shift
-        gathered = mx.take_along_axis(ids, mx.broadcast_to(mx.maximum(src, 0)[None], (bsz, seq)), 1)
-        return mx.where(
-            (pos[None] - (prev + 1) >= shift) & (src[None] >= 0), gathered, self.eos_token_id
-        )
+        pos = np.arange(ids.shape[1])
+        last_eos = np.maximum.accumulate(np.where(ids == self.eos_token_id, pos, -1), axis=1)
+        start = np.pad(last_eos[:, :-1], ((0, 0), (1, 0)), constant_values=-1) + 1
+        shifted = ids[:, np.maximum(pos - shift, 0)]
+        return np.where(pos - start >= shift, shifted, self.eos_token_id)
 
-    def indices(self, ids, prev_context):
-        n_new = ids.shape[1]
-        history = mx.concatenate([prev_context, ids], 1).astype(mx.int64)
-        shifted = [self._shift_right(history, s) for s in range(self.ngram_size)]
+    def indices(self, history, count):
+        history = history.astype(np.int64)
+        multipliers = np.asarray(self.layer_multipliers)
+        sizes = np.asarray(self.ngram_heads_vocab_sizes)
+        offsets = np.asarray(self.ngram_heads_offsets)
+        mixed = history * multipliers[0]
         blocks = []
-        for ngram in range(2, self.ngram_size + 1):
-            lo = (ngram - 2) * self.heads_per_ngram
-            hi = lo + self.heads_per_ngram
-            mixed = shifted[0] * self.layer_multipliers[0]
-            for p in range(1, ngram):
-                mixed = mx.bitwise_xor(mixed, shifted[p] * self.layer_multipliers[p])
-            gid = mixed[..., None] % self.ngram_heads_vocab_sizes[lo:hi].reshape(1, 1, -1)
-            blocks.append(gid + self.ngram_heads_offsets[lo:hi].reshape(1, 1, -1))
-        return mx.concatenate(blocks, -1)[:, -n_new:]
+        for shift in range(1, self.ngram_size):
+            mixed = mixed ^ (self._shift_right(history, shift) * multipliers[shift])
+            heads = slice((shift - 1) * self.heads_per_ngram, shift * self.heads_per_ngram)
+            blocks.append(mixed[..., None] % sizes[heads] + offsets[heads])
+        return np.concatenate(blocks, -1)[:, -count:]
 
-    def prefetch(self, gid: mx.array) -> None:
-        self.store.prefetch_rows(gid)
-
-    def __call__(self, ids, prev_context, gid=None):
-        gid = self.indices(ids, prev_context) if gid is None else gid
+    def __call__(self, gid):
         return self.store.get_rows(gid).reshape(*gid.shape[:2], -1)
 
 
@@ -643,8 +644,8 @@ class PLELayer(nn.Module):
             cache[2] = mx.contiguous(full[:, -n:])
         return nn.silu(self.conv1d(full[:, -(n + seq) :]))
 
-    def __call__(self, hidden, ids, prev_ctx, cache, gid=None):
-        emb = self.ple_embedding(ids, prev_ctx, gid).astype(hidden.dtype)
+    def __call__(self, hidden, gid, cache):
+        emb = self.ple_embedding(gid).astype(hidden.dtype)
         key = self.norm_key(self.key_proj(emb)).reshape(*emb.shape[:-1], self.hc, self.d)
         value = self.value_proj(emb)
         query = self.norm_query(hidden).reshape(*hidden.shape[:-1], self.hc, self.d)
@@ -652,6 +653,11 @@ class PLELayer(nn.Module):
         gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
         gated = (mx.sigmoid(gate) * value[..., None, :]).reshape(*value.shape[:-1], -1)
         return gated + self._short_conv(self.norm_conv(gated), cache)
+
+
+def _inject(x, hyper, inject):
+    streams = hyper.reshape(*inject.shape, -1)
+    return (streams + x[..., None, :] * inject[..., None]).reshape(hyper.shape)
 
 
 class DecoderLayer(nn.Module):
@@ -668,19 +674,47 @@ class DecoderLayer(nn.Module):
         self.attn_hyper_connection = GatedResidual(args)
         self.mlp_hyper_connection = GatedResidual(args)
 
-    def __call__(self, h, rope, mask, cache, idx_cache, ids, prev_ctx, ple_gid=None):
-        if self.ple is not None:
-            h = h + self.ple(h, ids, prev_ctx, cache, ple_gid)
+        self.following = None
+        self._compiled_enter_mlp = mx.compile(self._enter_mlp)
+        self._compiled_inject = mx.compile(_inject)
+        self._compiled_linear_step = mx.compile(self._linear_step)
+
+    def route_logits(self, h):
+        return self.mlp.gate(self.mlp_hyper_connection(h)[0].astype(mx.float32))
+
+    def _enter_mlp(self, h):
+        guess = () if self.following is None else (self.following().route_logits(h),)
+        return *self.mlp_hyper_connection(h), *guess
+
+    def _linear_step(self, h, state, recurrent):
         x, hyper, inject = self.attn_hyper_connection(h)
-        x = (
-            self.linear_attn(x, cache)
-            if self.layer_type == "linear_attention"
-            else self.self_attn(x, rope, mask, cache, idx_cache)
-        )
-        h = hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
-        x, hyper, inject = self.mlp_hyper_connection(h)
-        x = self.mlp(x)
-        return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
+        x, state, recurrent = self.linear_attn.step(x, state, recurrent)
+        return state, recurrent, *self._enter_mlp(_inject(x, hyper, inject))
+
+    def __call__(self, h, rope, mask, cache, idx_cache, ple_gid):
+        if self.ple is not None:
+            h = h + self.ple(h, ple_gid, cache)
+        single = h.size == h.shape[-1]
+        linear = self.layer_type == "linear_attention"
+        if single and linear and cache is not None and cache[1] is not None:
+            cache[0], cache[1], x, hyper, inject, *guess = self._compiled_linear_step(
+                h, cache[0], cache[1]
+            )
+            cache.advance(1)
+        else:
+            x, hyper, inject = self.attn_hyper_connection(h)
+            x = (
+                self.linear_attn(x, cache)
+                if linear
+                else self.self_attn(x, rope, mask, cache, idx_cache)
+            )
+            h = _inject(x, hyper, inject)
+            enter_mlp = self._compiled_enter_mlp if single else self._enter_mlp
+            x, hyper, inject, *guess = enter_mlp(h)
+        if guess:
+            self.mlp.store.lookahead.propose(self.mlp.layer_idx + 1, guess[0])
+        self.mlp.store.settle()
+        return (self._compiled_inject if single else _inject)(self.mlp(x), hyper, inject)
 
 
 class Qwen4ExpModel(nn.Module):
@@ -691,6 +725,9 @@ class Qwen4ExpModel(nn.Module):
         self.layers = [
             DecoderLayer(args, i, experts, ple_store) for i in range(args.num_hidden_layers)
         ]
+        if experts is not None and experts.prefetch_count:
+            for layer, following in zip(self.layers, self.layers[1:], strict=False):
+                layer.following = weakref.ref(following)
         self.hyper_connection_mixer = GatedResidual(args, False)
         self.rope = RotaryEmbedding(
             int(args.head_dim * args.partial_rotary_factor), args.rope_theta
@@ -711,37 +748,62 @@ class Qwen4ExpModel(nn.Module):
         attn_cache = cache[first_attention] if first_attention is not None else None
         mask = create_attention_mask(h, [attn_cache] if attn_cache is not None else None)
         ctx_len = self.args.ngram_size - 1
-        eos = _first_eos_token(self.args.eos_token_id)
         pc = cache[self.ple_layer]
-        prev = pc[3] if pc is not None else None
-        prev_ctx = prev if prev is not None else mx.full((ids.shape[0], ctx_len), eos, ids.dtype)
+        if pc is None or pc[3] is None:
+            eos = _first_eos_token(self.args.eos_token_id)
+            context = np.full((ids.shape[0], ctx_len), eos)
+        else:
+            context = np.asarray(pc[3])
+        history = np.concatenate([context, np.asarray(ids)], 1)
         if pc is not None:
-            pc[3] = mx.concatenate([prev_ctx, ids], 1)[:, -ctx_len:]
+            pc[3] = mx.array(history[:, -ctx_len:], dtype=ids.dtype)
         ple_embedding = self.layers[self.ple_layer].ple.ple_embedding
-        ple_gid = ple_embedding.indices(ids, prev_ctx)
-        ple_embedding.prefetch(ple_gid)
+        ple_gid = ple_embedding.indices(history, ids.shape[1])
+        ple_embedding.store.prefetch_rows(ple_gid)
         h = mx.tile(h, (1, 1, self.hc))
-        for layer, state in zip(self.layers, cache, strict=True):
-            idx_cache = state.indexer if state is not None and hasattr(state, "indexer") else None
-            h = layer(h, self.rope, mask, state, idx_cache, ids, prev_ctx, ple_gid)
-        return self.hyper_connection_mixer(h)
+        experts = self.layers[0].mlp.store
+        experts.build_early = True
+        try:
+            for layer, state in zip(self.layers, cache, strict=True):
+                idx_cache = getattr(state, "indexer", None)
+                h = layer(h, self.rope, mask, state, idx_cache, ple_gid)
+            h = self.hyper_connection_mixer(h)
+            experts.settle()
+        finally:
+            experts.build_early = False
+        return h
 
 
 class _IndexerCache(_BaseCache):
-    def __init__(self):
-        self.keys = None
+    step = 256
 
-    def update(self, keys):
-        self.keys = keys if self.keys is None else mx.concatenate([self.keys, keys], 1)
-        return self.keys
+    def __init__(self):
+        self.raw = None
+        self.blocks = None
+        self.count = 0
+
+    @property
+    def pooled(self):
+        return self.blocks[:, : self.count]
+
+    def update(self, raw, ratio, pool):
+        raw = raw if self.raw is None else mx.concatenate([self.raw, raw], 1)
+        new = raw.shape[1] // ratio
+        if new:
+            pooled = pool(raw[:, : new * ratio], self.count)
+            end = self.count + new
+            if self.blocks is None or end > self.blocks.shape[1]:
+                size = (new + self.step - 1) // self.step * self.step
+                room = mx.zeros((raw.shape[0], size, raw.shape[2]), dtype=raw.dtype)
+                kept = [] if self.blocks is None else [self.pooled]
+                self.blocks = mx.concatenate([*kept, room], 1)
+            self.blocks[:, self.count : end] = pooled
+            self.count = end
+        self.raw = mx.contiguous(raw[:, new * ratio :])
 
     @property
     def state(self):
-        return self.keys
-
-    @state.setter
-    def state(self, value):
-        self.keys = value
+        return [array for array in (self.raw, self.blocks) if array is not None]
 
 
 class _AttnCache(KVCache):
@@ -771,8 +833,8 @@ class Model(nn.Module):
         if not args.text.tie_word_embeddings:
             self.lm_head = nn.Linear(args.text.hidden_size, args.text.vocab_size, bias=False)
 
-    def __call__(self, inputs, cache=None, input_embeddings=None):
-        out = self.model(inputs, cache, input_embeddings)
+    def __call__(self, inputs, cache=None, input_embeddings=None, logits_to_keep=0):
+        out = self.model(inputs, cache, input_embeddings)[:, -logits_to_keep:]
         if self.args.text.tie_word_embeddings:
             return self.model.embed_tokens.as_linear(out)
         return self.lm_head(out)
