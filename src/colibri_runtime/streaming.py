@@ -43,7 +43,7 @@ class StreamStats:
 def mix_experts(outputs: mx.array, weights: mx.array, shared: mx.array) -> mx.array:
     routed = outputs.reshape(-1, weights.shape[-1], shared.shape[-1])
     routed = (routed * weights.reshape(-1, weights.shape[-1])[..., None]).sum(1)
-    return routed.astype(shared.dtype).reshape(shared.shape) + shared
+    return routed.reshape(shared.shape).astype(shared.dtype) + shared
 
 
 class ExpertSlab:
@@ -83,7 +83,7 @@ class ExpertSlab:
                 buffers.append(tensors[suffix])
         mx.eval(buffers)
         self.pool = index.open_pool(buffers, groups)
-        self.mix = mx.compile(self._mix)
+        self._compiled_mix = mx.compile(self._mix)
 
     def _linear(self, x: mx.array, tensors: dict[str, mx.array], ids: mx.array) -> mx.array:
         if "scales" not in tensors:
@@ -99,15 +99,27 @@ class ExpertSlab:
             bits=self.bits,
         )
 
+    @staticmethod
+    def _ids(slots: Sequence[int] | np.ndarray) -> tuple[mx.array, mx.array]:
+        outer = np.asarray(slots, dtype=np.uint32)
+        return mx.array(np.stack([outer * 2, outer * 2 + 1])), mx.array(outer)
+
     def __call__(self, x: mx.array, slots: Sequence[int] | np.ndarray) -> mx.array:
-        return self._apply(x, mx.array(slots, dtype=mx.uint32))
+        return self._apply(x, *self._ids(slots))
 
-    def _mix(self, x: mx.array, ids: mx.array, weights: mx.array, shared: mx.array) -> mx.array:
-        return mix_experts(self._apply(x.reshape(1, 1, -1), ids), weights, shared)
+    def mix(
+        self, x: mx.array, slots: Sequence[int], weights: mx.array, shared: mx.array
+    ) -> mx.array:
+        return self._compiled_mix(x, *self._ids(slots), weights, shared)
 
-    def _apply(self, x: mx.array, ids: mx.array) -> mx.array:
-        gate, up = self._linear(x[None], self._inner, mx.stack([ids * 2, ids * 2 + 1]))
-        return self._linear(nn.silu(gate) * up, self._outer, ids).astype(x.dtype)
+    def _mix(
+        self, x: mx.array, inner: mx.array, outer: mx.array, weights: mx.array, shared: mx.array
+    ) -> mx.array:
+        return mix_experts(self._apply(x.reshape(1, 1, -1), inner, outer), weights, shared)
+
+    def _apply(self, x: mx.array, inner: mx.array, outer: mx.array) -> mx.array:
+        gate, up = self._linear(x[None], self._inner, inner)
+        return self._linear(nn.silu(gate) * up, self._outer, outer).astype(x.dtype)
 
 
 @dataclass(slots=True)

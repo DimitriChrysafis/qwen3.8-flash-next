@@ -201,19 +201,10 @@ class RMSNormGated(nn.Module):
         return (act(gate.astype(mx.float32)) * out.astype(mx.float32)).astype(x.dtype)
 
 
-def _rope_partial(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
-    d = cos.shape[-1]
-    cos, sin = cos.astype(x.dtype), sin.astype(x.dtype)
-    xr, xp = x[..., :d], x[..., d:]
-    half = d // 2
-    rot = mx.concatenate([-xr[..., half:], xr[..., :half]], axis=-1)
-    xr = xr * cos + rot * sin
-    return mx.concatenate([xr, xp], axis=-1) if xp.shape[-1] else xr
-
-
 def _l2norm(x: mx.array, eps: float = 1e-6) -> mx.array:
-    xf = x.astype(mx.float32)
-    return (xf * mx.rsqrt((xf * xf).sum(-1, keepdims=True) + eps)).astype(x.dtype)
+    size = x.shape[-1]
+    unit = mx.fast.rms_norm(x, None, eps / size)
+    return (unit.astype(mx.float32) * size**-0.5).astype(x.dtype)
 
 
 class RotaryEmbedding:
@@ -222,12 +213,12 @@ class RotaryEmbedding:
             raise ValueError("rotary dimension must be a positive even number")
         if base <= 0:
             raise ValueError("rotary base must be positive")
-        self.inv_freq = base ** (-mx.arange(0, dim, 2, dtype=mx.float32) / dim)
+        self.dim, self.base = dim, base
 
-    def __call__(self, positions: mx.array) -> tuple[mx.array, mx.array]:
-        freqs = positions.astype(mx.float32)[..., None] * self.inv_freq
-        emb = mx.concatenate([freqs, freqs], axis=-1)
-        return mx.cos(emb), mx.sin(emb)
+    def __call__(self, x: mx.array, offset: int, scale: int = 1) -> mx.array:
+        return mx.fast.rope(
+            x, self.dim, traditional=False, base=self.base, scale=scale, offset=offset
+        )
 
 
 ATTENTION_CHUNK = 1024
@@ -259,9 +250,7 @@ class QSAIndexer(nn.Module):
         bsz, tokens, _ = raw.shape
         blocks = raw.reshape(bsz, tokens // self.compress_ratio, self.compress_ratio, -1)
         pooled = self.k_layernorm(blocks.astype(mx.float32).mean(2).astype(raw.dtype))
-        starts = (first + mx.arange(pooled.shape[1])) * self.compress_ratio
-        cos, sin = rope(starts[None])
-        return _rope_partial(pooled, cos, sin)
+        return rope(pooled, first, self.compress_ratio)
 
     def __call__(self, x, rope, cache, offset):
         bsz, seq, _ = x.shape
@@ -272,12 +261,11 @@ class QSAIndexer(nn.Module):
         if offset + seq <= self.token_budget:
             return None
         q = qk[..., :split].reshape(bsz, seq, self.n_heads, self.head_dim)
-        cos, sin = rope(mx.arange(offset, offset + seq)[None])
-        q = _rope_partial(self.q_layernorm(q), cos[:, :, None], sin[:, :, None])
+        q = rope(self.q_layernorm(q).transpose(0, 2, 1, 3), offset)
         return q.astype(mx.float32), cache.pooled.astype(mx.float32)
 
     def _top(self, q, pooled, visible=None):
-        scores = mx.einsum("bshd,bnd->bsnh", q, pooled)
+        scores = mx.einsum("bhsd,bnd->bsnh", q, pooled)
         scores = mx.maximum(scores, 0).sum(-1) / math.sqrt(self.head_dim)
         if visible is not None:
             scores = mx.where(visible, scores, -mx.inf)
@@ -291,7 +279,7 @@ class QSAIndexer(nn.Module):
         return mx.concatenate([tokens.reshape(-1).astype(tail.dtype), tail])
 
     def mask(self, q, pooled, first, kv_len):
-        bsz, seq = q.shape[:2]
+        bsz, _, seq, _ = q.shape
         n_blocks = kv_len // self.compress_ratio
         key_pos = mx.arange(kv_len)[None, None]
         q_pos = mx.arange(first, first + seq)[None, :, None]
@@ -334,9 +322,7 @@ class Attention(nn.Module):
         q = self.q_norm(q).transpose(0, 2, 1, 3)
         k = self.k_norm(self.k_proj(x).reshape(bsz, seq, self.n_kv_heads, -1)).transpose(0, 2, 1, 3)
         v = self.v_proj(x).reshape(bsz, seq, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-        cos, sin = rope(mx.arange(offset, offset + seq)[None])
-        q = _rope_partial(q, cos[:, None], sin[:, None])
-        k = _rope_partial(k, cos[:, None], sin[:, None])
+        q, k = rope(q, offset), rope(k, offset)
         if cache is not None:
             k, v = cache.update_and_fetch(k, v)
         if index is None:
@@ -358,7 +344,7 @@ class Attention(nn.Module):
         for start in range(0, q.shape[2], ATTENTION_CHUNK):
             part = q[:, :, start : start + ATTENTION_CHUNK]
             end = offset + start + part.shape[2]
-            chunk_q = index_q[:, start : start + ATTENTION_CHUNK]
+            chunk_q = index_q[:, :, start : start + ATTENTION_CHUNK]
             allowed = self.indexer.mask(chunk_q, pooled, offset + start, end)
             out.append(
                 mx.fast.scaled_dot_product_attention(
@@ -484,7 +470,7 @@ class StreamedSparseMoeBlock(nn.Module):
         results = []
         for experts, slots in self.store.iter_ready(self.layer_idx, unique_ids, merge=True):
             if len(experts) == self.top_k:
-                out = self.store.slab.mix(x, mx.array(slots, dtype=mx.uint32), weights, shared)
+                out = self.store.slab.mix(x, slots, weights, shared)
                 self.store.hold(self.layer_idx, experts, [out])
                 return out
             results.append(self.store.slab(x.reshape(1, 1, -1), slots)[:, 0])
@@ -536,8 +522,9 @@ class GatedResidual(nn.Module):
     def __call__(self, hyper):
         normed = self.hc_norm(hyper)
         w = nn.silu(self.input_mix_weight_down(normed) / self.hc)
-        w = mx.sigmoid(self.input_mix_weight_up(w)).reshape(*w.shape[:-1], self.hc, self.d)
-        mixed = (w * normed.reshape(*normed.shape[:-1], self.hc, self.d)).mean(-2)
+        streams = (*hyper.shape[:-1], self.hc, self.d)
+        w = self.input_mix_weight_up(w).reshape(streams)
+        mixed = (mx.sigmoid(w) * normed.reshape(streams) / self.hc).sum(-2)
         if self.block_inject_weight is None:
             return mixed
         inject = 2 * mx.sigmoid(self.block_inject_weight(normed) / self.hc)
@@ -676,7 +663,8 @@ class PLELayer(nn.Module):
 
 
 def _inject(x, hyper, inject):
-    return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
+    streams = hyper.reshape(*inject.shape, -1)
+    return (streams + x[..., None, :] * inject[..., None]).reshape(hyper.shape)
 
 
 class DecoderLayer(nn.Module):
@@ -695,6 +683,7 @@ class DecoderLayer(nn.Module):
 
         self.following = None
         self._compiled_enter_mlp = mx.compile(self._enter_mlp)
+        self._compiled_inject = mx.compile(_inject)
         self._compiled_linear_step = mx.compile(self._linear_step)
 
     def route_logits(self, h):
@@ -731,7 +720,7 @@ class DecoderLayer(nn.Module):
             x, hyper, inject, *guess = enter_mlp(h)
         if guess:
             self.mlp.store.lookahead.propose(self.mlp.layer_idx + 1, guess[0])
-        return _inject(self.mlp(x), hyper, inject)
+        return (self._compiled_inject if single else _inject)(self.mlp(x), hyper, inject)
 
 
 class Qwen4ExpModel(nn.Module):
