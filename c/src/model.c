@@ -5,6 +5,7 @@
 #include <dispatch/dispatch.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -468,12 +469,6 @@ void model_set_tokenizer(qmodel *m, tokenizer *tok) { m->tok = tok; }
 // ---------------------------------------------------------------------------
 // expert + ple stores
 
-typedef struct {
-    qmodel *m;
-    int64_t rows_per_shard;
-    uint64_t total_ple_rows;
-} stores;
-
 // dequantize nrows already-read raw rows of a q4 tensor into fp32
 // (nrows x cols). group_size applies to the q4 path.
 static int dequant_raw(st_tensor *t, st_tensor *st_scales, st_tensor *st_biases,
@@ -602,6 +597,8 @@ typedef struct {
     const int *tokens;
     const float *x;
     float *out; // [listed tokens from first, d]
+    float *work;
+    size_t stride;
     int first, d, inter, group_size;
 } expert_batch;
 
@@ -649,7 +646,7 @@ static int expert_read_find(const qmodel *m, uint64_t key) {
     return -1;
 }
 
-static void expert_read_ahead(qmodel *m, int layer, const int64_t *experts, int count) {
+static void expert_read_ahead(qmodel *m, int layer, const int *experts, int count) {
     for (int i = 0; i < count && m->n_reads < READ_AHEAD_MAX; i++) {
         uint64_t key = expert_key(layer, experts[i]);
         if (cache_peek(&m->expert_cache, key) || expert_read_find(m, key) >= 0) continue;
@@ -698,17 +695,21 @@ static void expert_run(void *context, size_t index) {
     }
     if (task->status) return;
     int n = task->count, d = b->d, inter = b->inter;
-    float *x = xmalloc((size_t)n * (d + 2 * inter) * sizeof(float));
-    float *gate = x + (size_t)n * d, *up = gate + (size_t)n * inter;
-    for (int i = 0; i < n; i++)
-        memcpy(x + (size_t)i * d, b->x + (size_t)b->tokens[task->first + i] * d,
-               (size_t)d * sizeof(float));
+    float *gate = b->work + (size_t)(task->first - b->first) * b->stride;
+    float *up = gate + (size_t)n * inter;
+    const float *x = b->x + (size_t)b->tokens[task->first] * d;
+    if (n > 1) {
+        float *gathered = up + (size_t)n * inter;
+        for (int i = 0; i < n; i++)
+            memcpy(gathered + (size_t)i * d, b->x + (size_t)b->tokens[task->first + i] * d,
+                   (size_t)d * sizeof(float));
+        x = gathered;
+    }
     expert_project(b, task->block, 0, n, inter, d, x, gate);
     expert_project(b, task->block, 1, n, inter, d, x, up);
     kernel_silu(gate, (size_t)n * inter, gate);
     kernel_mul(gate, up, (size_t)n * inter, gate);
     expert_project(b, task->block, 2, n, d, inter, gate, b->out + (size_t)(task->first - b->first) * d);
-    free(x);
 }
 
 #define PLE_BATCH 1024
@@ -826,6 +827,24 @@ static int ple_rows_load(qmodel *m, const int64_t *gids, size_t n, float *out,
 // ---------------------------------------------------------------------------
 // layer forward helpers
 
+static void dump_values(const float *x, size_t count, const char *format, ...) {
+    const char *dir = getenv("QWEN_DUMP_DIR");
+    if (!dir) return;
+    char path[1024];
+    int offset = snprintf(path, sizeof(path), "%s/", dir);
+    if (offset < 0 || (size_t)offset >= sizeof(path)) return;
+    va_list args;
+    va_start(args, format);
+    int len = vsnprintf(path + offset, sizeof(path) - offset, format, args);
+    va_end(args);
+    if (len < 0 || (size_t)len >= sizeof(path) - offset) return;
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fwrite(x, sizeof(float), count, f);
+        fclose(f);
+    }
+}
+
 // x: [n, hc*d] hyper state; returns mixed [n, d] and optionally inject [n, hc]
 static void gated_residual(const float *x, const float *hc_norm,
                            mweight *down, mweight *up, mweight *inject,
@@ -833,25 +852,6 @@ static void gated_residual(const float *x, const float *hc_norm,
                            float *inject_out, float *scratch) {
     // normed = rmsnorm_grouped(x, hc_norm) over groups of d
     kernel_rmsnorm_grouped(x, hc_norm, (size_t)n * hc * d, (size_t)d, (size_t)n, 1e-6f, scratch);
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            static unsigned long call = 0;
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/gr_x_%lu_n%zu.bin", dd, call, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(x, sizeof(float), (size_t)n * hc * d, f);
-                fclose(f);
-            }
-            snprintf(path, sizeof(path), "%s/gr_normed_%lu_n%zu.bin", dd, call++, (size_t)n);
-            f = fopen(path, "wb");
-            if (f) {
-                fwrite(scratch, sizeof(float), (size_t)n * hc * d, f);
-                fclose(f);
-            }
-        }
-    }
     float *w = scratch + (size_t)n * hc * d; // [n, lowrank]
     float *tmp = w + (size_t)n * lowrank;    // [n, hc*d]
     // w = silu(down(normed) / hc)
@@ -861,20 +861,13 @@ static void gated_residual(const float *x, const float *hc_norm,
     // w = sigmoid(up(w)) -> [n, hc, d]
     linear_forward(up, n, (int)up->rows, (int)up->cols, w, tmp, 64);
     kernel_sigmoid(tmp, (size_t)n * hc * d, tmp);
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            static unsigned long call = 0;
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/gr_w_%lu_n%zu.bin", dd, call++, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(tmp, sizeof(float), (size_t)n * hc * d, f);
-                fclose(f);
-            }
-        }
+    if (getenv("QWEN_DUMP_DIR")) {
+        static unsigned long call = 0;
+        size_t count = (size_t)n * hc * d;
+        dump_values(x, count, "gr_x_%lu_n%d.bin", call, n);
+        dump_values(scratch, count, "gr_normed_%lu_n%d.bin", call, n);
+        dump_values(tmp, count, "gr_w_%lu_n%d.bin", call++, n);
     }
-    
     // mixed = mean over hc of tmp * normed
     for (int t = 0; t < n; t++) {
         for (int i = 0; i < d; i++) {
@@ -895,17 +888,6 @@ static void gated_residual(const float *x, const float *hc_norm,
         kernel_scale(inject_out, 2.0f, (size_t)n * hc, inject_out);
     }
     
-}
-
-static void dump_floats(const char *name, int n, const float *x, size_t count) {
-    const char *dir = getenv("QWEN_DUMP_DIR");
-    if (!dir) return;
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/%s_n%d.bin", dir, name, n);
-    FILE *f = fopen(path, "wb");
-    if (!f) return;
-    fwrite(x, sizeof(float), count, f);
-    fclose(f);
 }
 
 static void kv_reserve(const qcfg *c, qlayer *l, int rows) {
@@ -1020,11 +1002,13 @@ static void attn_head(void *ctx, size_t i) {
     size_t kv_head = head / (c->num_attn_heads / c->num_kv_heads);
     const float *keys = job->l->k_cache + kv_head * dim;
     const float *values = job->l->v_cache + kv_head * dim;
-    const key_span *spans = job->spans + t * job->max_spans;
-    int count = job->span_counts[t];
+    key_span full = {0, job->offset + (int)t + 1};
+    const key_span *spans = job->spans ? job->spans + t * job->max_spans : &full;
+    int count = job->spans ? job->span_counts[t] : 1;
     size_t total = 0;
     for (int s = 0; s < count; s++) total += (size_t)(spans[s].end - spans[s].start);
-    float *weights = xmalloc(total * sizeof(float));
+    float local[2048];
+    float *weights = total <= 2048 ? local : xmalloc(total * sizeof(float));
     float *at = weights;
     for (int s = 0; s < count; s++) {
         int len = spans[s].end - spans[s].start;
@@ -1042,7 +1026,7 @@ static void attn_head(void *ctx, size_t i) {
                     values + spans[s].start * row, (int)row, at, 1, 1, out, 1);
         at += len;
     }
-    free(weights);
+    if (weights != local) free(weights);
     float *gate = job->q_gate + (i * 2 + 1) * dim;
     kernel_sigmoid(gate, dim, gate);
     kernel_mul(out, gate, dim, out);
@@ -1073,7 +1057,7 @@ static void attention_forward(qmodel *m, qlayer *l, const float *x, int n,
     linear_forward(l->q_proj, n, h * hd * 2, d, x, q_gate, 64);
     linear_forward(l->k_proj, n, kvh * hd, d, x, k, 64);
     linear_forward(l->v_proj, n, kvh * hd, d, x, l->v_cache + (size_t)offset * kvh * hd, 64);
-    dump_floats("attn_qraw", n, q_gate, (size_t)n * h * hd * 2);
+    dump_values(q_gate, (size_t)n * h * hd * 2, "attn_qraw_n%d.bin", n);
 
     for (int t = 0; t < n; t++) {
         const float *cs = rope_cos + (size_t)t * half, *sn = rope_sin + (size_t)t * half;
@@ -1098,18 +1082,18 @@ static void attention_forward(qmodel *m, qlayer *l, const float *x, int n,
     int blocks = total / c->indexer_compress_ratio;
     index_blocks(c, l, half, offset / c->indexer_compress_ratio, blocks);
     l->kv_len = total;
-    dump_floats("idx_keys", n, l->idx_keys, (size_t)total * ihd);
-    dump_floats("attn_q", n, q, (size_t)n * h * hd);
-    dump_floats("attn_k", n, k, (size_t)n * kvh * hd);
+    dump_values(l->idx_keys, (size_t)total * ihd, "idx_keys_n%d.bin", n);
+    dump_values(q, (size_t)n * h * hd, "attn_q_n%d.bin", n);
+    dump_values(k, (size_t)n * kvh * hd, "attn_k_n%d.bin", n);
 
     int topk = c->indexer_budget / c->indexer_compress_ratio;
-    int max_spans = blocks <= topk ? 1 : topk + 1;
     attn_job job = {.c = c, .l = l, .q = q, .idx_q = idx_q, .q_gate = q_gate, .out = attn_out,
-                    .spans = xmalloc((size_t)n * max_spans * sizeof(key_span)),
-                    .span_counts = xmalloc((size_t)n * sizeof(int)),
-                    .offset = offset, .max_spans = max_spans};
-    if (max_spans == 1) for (int t = 0; t < n; t++) attn_select(&job, (size_t)t);
-    else dispatch_apply_f((size_t)n, DISPATCH_APPLY_AUTO, &job, attn_select);
+                    .offset = offset, .max_spans = topk + 1};
+    if (blocks > topk) {
+        job.spans = xmalloc((size_t)n * job.max_spans * sizeof(key_span));
+        job.span_counts = xmalloc((size_t)n * sizeof(int));
+        dispatch_apply_f((size_t)n, DISPATCH_APPLY_AUTO, &job, attn_select);
+    }
     dispatch_apply_f((size_t)n * h, DISPATCH_APPLY_AUTO, &job, attn_head);
     free(job.spans);
     free(job.span_counts);
@@ -1119,7 +1103,7 @@ static void attention_forward(qmodel *m, qlayer *l, const float *x, int n,
 typedef struct {
     const qcfg *c;
     const qlayer *l;
-    const float *q, *k, *v, *a, *b;
+    const float *qkv, *a, *b;
     float *out;
     int n;
 } delta_job;
@@ -1135,8 +1119,9 @@ static void delta_head(void *ctx, size_t h) {
     for (size_t t = 0; t < (size_t)job->n; t++) {
         float decay = expf(rate * log1pf(expf(job->a[t * hv + h] + job->l->dt_bias[h])));
         float beta = 1.0f / (1.0f + expf(-job->b[t * hv + h]));
-        kernel_delta_step(state, job->q + (t * hk + kh) * dk, job->k + (t * hk + kh) * dk,
-                          job->v + (t * hv + h) * dv, decay, beta, dv, dk,
+        const float *row = job->qkv + t * (2 * hk * dk + hv * dv);
+        kernel_delta_step(state, row + kh * dk, row + (hk + kh) * dk,
+                          row + 2 * hk * dk + h * dv, decay, beta, dv, dk,
                           job->out + (t * hv + h) * dv);
     }
 }
@@ -1151,84 +1136,39 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
     int key_dim = hk * dk, value_dim = hv * dv;
     int conv_dim = key_dim * 2 + value_dim;
     int kconv = c->linear_conv_kernel_dim;
-    float *mixed = scratch;                       // [n, conv_dim]
-    float *z = mixed + (size_t)n * conv_dim;      // [n, value_dim]
-    float *ab = z + (size_t)n * value_dim;        // [n, 2*hv]
-    float *conv_in = ab + (size_t)n * 2 * hv;     // [(kconv-1)+n, conv_dim]
-    float *conv_out = conv_in + (size_t)((kconv - 1) + n) * conv_dim; // [n, conv_dim]
-    float *qkvbuf = conv_out + (size_t)n * conv_dim;                 // [n, conv_dim]
-    float *a = ab, *b = ab + (size_t)n * hv;
-    float *out_raw = qkvbuf + (size_t)n * conv_dim;                  // [n, hv*dv]
-    float *g = out_raw + (size_t)n * hv * dv;                        // [n, hv]
-    
+    size_t history = (size_t)(kconv - 1) * conv_dim;
+    float *conv_in = scratch;
+    float *conv_out = conv_in + history + (size_t)n * conv_dim;
+    float *z = conv_out + (size_t)n * conv_dim;
+    float *a = z + (size_t)n * value_dim, *b = a + (size_t)n * hv;
 
-    linear_forward(l->in_qkv, n, conv_dim, d, x, mixed, 64);
-    
+    memcpy(conv_in, l->conv_state, history * sizeof(float));
+    linear_forward(l->in_qkv, n, conv_dim, d, x, conv_in + history, 64);
     linear_forward(l->in_z, n, value_dim, d, x, z, 64);
-    
     gemm_bf16(n, hv, d, x, l->in_a->bf16, a);
-    
-    
     gemm_bf16(n, hv, d, x, l->in_b->bf16, b);
-    
-    memcpy(conv_in, l->conv_state, (size_t)(kconv - 1) * conv_dim * sizeof(float));
-    memcpy(conv_in + (size_t)(kconv - 1) * conv_dim, mixed, (size_t)n * conv_dim * sizeof(float));
-    
-    memcpy(l->conv_state, conv_in + (size_t)n * conv_dim, (size_t)(kconv - 1) * conv_dim * sizeof(float));
-    // conv1d depthwise over conv_in (kconv-1+n rows), take last n rows
-    kernel_conv1d_depthwise(conv_in, (size_t)((kconv - 1) + n), (size_t)conv_dim,
-                            l->conv1d->bf16, (size_t)kconv, 1, (size_t)(kconv - 1), conv_out);
+    memcpy(l->conv_state, conv_in + (size_t)n * conv_dim, history * sizeof(float));
+    kernel_conv1d_depthwise(conv_in, (size_t)(kconv - 1) + n, conv_dim,
+                            l->conv1d->bf16, kconv, 1, kconv - 1, conv_out);
     kernel_silu(conv_out, (size_t)n * conv_dim, conv_out);
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/deltanet_conv_n%zu.bin", dd, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(conv_out, sizeof(float), (size_t)n * conv_dim, f);
-                fclose(f);
-            }
-        }
-    }
-    // split q/k/v
-    
-    // q/k/v are interleaved per token in the conv output [n, conv_dim]
-    float *q = qkvbuf, *k = qkvbuf + (size_t)n * key_dim, *v = qkvbuf + (size_t)n * (key_dim * 2);
-    for (int t = 0; t < n; t++) {
-        const float *row = conv_out + (size_t)t * conv_dim;
-        memcpy(q + (size_t)t * key_dim, row, (size_t)key_dim * sizeof(float));
-        memcpy(k + (size_t)t * key_dim, row + key_dim, (size_t)key_dim * sizeof(float));
-        memcpy(v + (size_t)t * value_dim, row + 2 * key_dim, (size_t)value_dim * sizeof(float));
-    }
-    
-    // l2norm q/k and scale q
+    dump_values(conv_out, (size_t)n * conv_dim, "deltanet_conv_n%d.bin", n);
+
     float scale_q = 1.0f / sqrtf((float)dk);
     for (int t = 0; t < n; t++) {
-        for (int hh = 0; hh < hk; hh++) {
-            kernel_l2norm(q + ((size_t)t * hk + hh) * dk, (size_t)dk, 1e-6f, q + ((size_t)t * hk + hh) * dk);
-            kernel_l2norm(k + ((size_t)t * hk + hh) * dk, (size_t)dk, 1e-6f, k + ((size_t)t * hk + hh) * dk);
-            kernel_scale(q + ((size_t)t * hk + hh) * dk, scale_q, (size_t)dk, q + ((size_t)t * hk + hh) * dk);
+        for (int h = 0; h < hk; h++) {
+            float *q = conv_out + (size_t)t * conv_dim + h * dk;
+            float *k = q + key_dim;
+            kernel_l2norm(q, dk, 1e-6f, q);
+            kernel_l2norm(k, dk, 1e-6f, k);
+            kernel_scale(q, scale_q, dk, q);
         }
     }
-    
-    
-    delta_job job = {.c = c, .l = l, .q = q, .k = k, .v = v, .a = a, .b = b, .out = out_raw, .n = n};
+
+    float *out_raw = conv_in;
+    delta_job job = {.c = c, .l = l, .qkv = conv_out, .a = a, .b = b, .out = out_raw, .n = n};
     dispatch_apply_f((size_t)hv, DISPATCH_APPLY_AUTO, &job, delta_head);
 
-    // rmsnorm_gated + out_proj
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/deltanet_rec_n%zu.bin", dd, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(out_raw, sizeof(float), (size_t)n * hv * dv, f);
-                fclose(f);
-            }
-        }
-    }
+    dump_values(out_raw, (size_t)n * value_dim, "deltanet_rec_n%d.bin", n);
     for (int t = 0; t < n; t++) {
         for (int h = 0; h < hv; h++) {
             float *orow = out_raw + ((size_t)t * hv + h) * dv;
@@ -1240,7 +1180,6 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
     }
     
     linear_forward(l->out_proj, n, d, value_dim, out_raw, out, 64);
-    (void)g;
 }
 
 // experts are evicted by how often they were routed to, each token counting
@@ -1262,7 +1201,7 @@ static void center(float *x, int n) {
 }
 
 typedef struct {
-    int64_t expert;
+    int expert;
     int votes;
     float best;
 } route_vote;
@@ -1341,13 +1280,15 @@ static void lookahead_learn(qmodel *m, int layer, const float *logits, int n) {
 
 // run a batch of experts in parallel, cached ones first so they compute while
 // the others are read, and add their weighted outputs to out
-static int experts_forward(qmodel *m, int layer, const int64_t *ids, int count, const int *ends,
+static int experts_forward(qmodel *m, int layer, const int *ids, int count, const int *ends,
                            int first, int last, const int *tokens, const float *share,
                            const float *x, float *out, int rest, const float *h, int n,
-                           err_t *err) {
+                           float *workspace, err_t *err) {
     int d = m->cfg.hidden_size;
     expert_task tasks[EXPERT_BATCH];
-    float *results = xmalloc((size_t)(last - first) * d * sizeof(float));
+    size_t stride = 2 * m->cfg.moe_intermediate_size + (n > 1 ? d : 0);
+    size_t rows = last - first;
+    float *results = n == 1 ? workspace : xmalloc(rows * (d + stride) * sizeof(float));
     int cached = 0, loading = 0, status = 0;
     double started = now_s();
     for (int i = 0; i < count; i++) {
@@ -1370,6 +1311,7 @@ static int experts_forward(qmodel *m, int layer, const int64_t *ids, int count, 
     else lookahead_start(m, layer + 1, h, n);
     expert_batch batch = {.layout = &m->layers[layer].experts, .tasks = tasks, .tokens = tokens,
                           .x = x, .out = results, .first = first, .d = d,
+                          .work = results + rows * d, .stride = stride,
                           .inter = m->cfg.moe_intermediate_size, .group_size = m->cfg.group_size};
     dispatch_apply_f((size_t)count, DISPATCH_APPLY_AUTO, &batch, expert_run);
     double ready = started;
@@ -1388,7 +1330,7 @@ static int experts_forward(qmodel *m, int layer, const int64_t *ids, int count, 
     }
     for (int i = cached; i < count; i++) expert_read_finish(m, tasks[i].read, tasks[i].status);
     m->stats.expert_wait_seconds += ready - started;
-    free(results);
+    if (n > 1) free(results);
     return status;
 }
 
@@ -1402,8 +1344,8 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, const float *h, int
     int moe_inter = c->moe_intermediate_size;
     // per-call buffers come from the layer scratch (free after the gated
     // residual that ran just before us)
-    int64_t *unique = (int64_t *)scratch;
-    int *idx = (int *)(unique + (size_t)n * topk);
+    int *unique = (int *)scratch;
+    int *idx = unique + (size_t)n * topk;
     int *tok_ids = idx + (size_t)n * topk;
     float *weights = (float *)(tok_ids + (size_t)n * topk);
     float *logits = weights + (size_t)n * topk;
@@ -1434,12 +1376,15 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, const float *h, int
     memset(out, 0, (size_t)n * d * sizeof(float));
     lookahead_learn(m, layer, logits, n);
     // group the token list by expert
-    int *start = xcalloc((size_t)n_exp + 1, sizeof(int));
-    for (int i = 0; i < n * topk; i++) start[idx[i] + 1]++;
+    int *start = (int *)logits;
+    memset(start, 0, (size_t)n_exp * sizeof(int));
+    for (int i = 0; i < n * topk; i++) start[idx[i]]++;
     int nunique = 0;
-    for (int e = 0; e < n_exp; e++) {
-        if (start[e + 1]) unique[nunique++] = e;
-        start[e + 1] += start[e];
+    for (int e = 0, offset = 0; e < n_exp; e++) {
+        int count = start[e];
+        if (count) unique[nunique++] = e;
+        start[e] = offset;
+        offset += count;
     }
     for (int i = 0; i < n * topk; i++) {
         int at = start[idx[i]]++;
@@ -1451,10 +1396,9 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, const float *h, int
         int count = nunique - from < EXPERT_BATCH ? nunique - from : EXPERT_BATCH;
         int last = start[unique[from + count - 1]];
         status = experts_forward(m, layer, unique + from, count, start, first, last, tok_ids,
-                                 share, x, out, nunique - from - count, h, n, err);
+                                 share, x, out, nunique - from - count, h, n, sh, err);
         first = last;
     }
-    free(start);
     expert_reads_harvest(m, layer + 1);
     if (status) return -1;
     // shared expert
@@ -1539,21 +1483,10 @@ static void ple_forward(qmodel *m, qlayer *l, float *h, const float *emb, int n,
     float *key = scratch;                                      // [n, hc_dim]
     float *value = key + (size_t)n * hc_dim;                   // [n, d]
     float *query = value + (size_t)n * d;                      // [n, hc_dim]
-    float *gated = query + (size_t)n * hc_dim;                 // [n, hc_dim]
-    float *conv_in = gated + (size_t)n * hc_dim;               // [ple_state_len + n, hc_dim]
-    {
-        const char *dd = getenv("QWEN_DUMP_DIR");
-        if (dd) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/ple_emb_n%zu.bin", dd, (size_t)n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(emb, sizeof(float), (size_t)n * c->ple_embed_dim, f);
-                fclose(f);
-            }
-        }
-    }
-    
+    float *gated = key;
+    float *conv_in = query;
+    dump_values(emb, (size_t)n * c->ple_embed_dim, "ple_emb_n%d.bin", n);
+
     // key = norm_key(key_proj(emb)) [n, hc, d]
     // the projectors use the global group size; only the ngram embedding
     // shards are quantized at ple_group_size
@@ -1589,12 +1522,10 @@ static void ple_forward(qmodel *m, qlayer *l, float *h, const float *emb, int n,
         int state_len = (c->ple_conv_kernel_size - 1) * c->ngram_size;
         // the residual adds the un-normed gated; the conv consumes the normed
         // version (colibri: gated + short_conv(norm_conv(gated)))
-        float *gated_normed = conv_in + (size_t)(state_len + n) * hc_dim +
-                              (size_t)n * hc_dim; // past conv_out's full span
-        kernel_rmsnorm_grouped(gated, l->ple_norm_conv, (size_t)n * hc_dim,
-                               (size_t)d, (size_t)n, 1e-6f, gated_normed);
         memcpy(conv_in, l->ple_state, (size_t)state_len * hc_dim * sizeof(float));
-        memcpy(conv_in + (size_t)state_len * hc_dim, gated_normed, (size_t)n * hc_dim * sizeof(float));
+        kernel_rmsnorm_grouped(gated, l->ple_norm_conv, (size_t)n * hc_dim,
+                               (size_t)d, (size_t)n, 1e-6f,
+                               conv_in + (size_t)state_len * hc_dim);
         memcpy(l->ple_state, conv_in + (size_t)n * hc_dim, (size_t)state_len * hc_dim * sizeof(float));
         float *conv_out = conv_in + (size_t)(state_len + n) * hc_dim;
         kernel_conv1d_depthwise(conv_in, (size_t)(state_len + n), (size_t)hc_dim,
@@ -1610,6 +1541,40 @@ static void ple_forward(qmodel *m, qlayer *l, float *h, const float *emb, int n,
 // ---------------------------------------------------------------------------
 // forward
 
+static void add_residual(float *h, const float *branch, const float *inject,
+                         size_t n, int hc, int d) {
+    for (size_t t = 0; t < n; t++) {
+        for (int channel = 0; channel < hc; channel++) {
+            float scale = inject[t * hc + channel];
+            float *dest = h + (t * hc + channel) * d;
+            for (int j = 0; j < d; j++) dest[j] += scale * branch[t * d + j];
+        }
+    }
+}
+
+static size_t forward_workspace(const qcfg *c, size_t n) {
+    size_t d = c->hidden_size, hd = d * c->hc_count;
+    size_t hv = c->linear_num_value_heads, v = hv * c->linear_value_head_dim;
+    size_t conv = 2 * (size_t)c->linear_num_key_heads * c->linear_key_head_dim + v;
+    size_t history = (size_t)(c->ple_conv_kernel_size - 1) * c->ngram_size;
+    size_t inter = c->moe_intermediate_size;
+    size_t topk = c->num_experts_per_tok;
+    size_t shared = n * (inter + (inter > d ? inter : d + 1));
+    size_t routed = n == 1 ? topk * (d + 2 * inter) : 0;
+    size_t sizes[] = {
+        n * ((2 * c->indexer_n_heads + 1) * c->indexer_head_dim +
+             (4 * c->num_attn_heads + 1) * c->head_dim),
+        n * (2 * conv + v + 2 * hv) + (c->linear_conv_kernel_dim - 1) * conv,
+        (3 * n + history) * hd + n * d,
+        n * (2 * hd + c->hc_lowrank),
+        n * (5 * topk + c->num_experts) + (shared > routed ? shared : routed),
+    };
+    size_t peak = 0;
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); i++)
+        if (sizes[i] > peak) peak = sizes[i];
+    return peak;
+}
+
 int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
                   size_t keep, float *logits, err_t *err) {
     qcfg *c = &m->cfg;
@@ -1622,186 +1587,63 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
         err_set(err, "model_forward: decode expects one token");
         return -1;
     }
-    static const char *dump_dir = NULL;
-    if (!dump_dir) dump_dir = getenv("QWEN_DUMP_DIR");
     int d = c->hidden_size;
     int hc = c->hc_count;
     int hc_dim = hc * d;
     double t0 = now_s();
-    // scratch sizing: attention path needs the most
-    size_t max_fn_scratch = 0; // per-layer function scratch (attention/deltanet/ple/gr)
-    {
-        // attention
-        size_t need = (size_t)n * ((2 * c->indexer_n_heads + 1) * c->indexer_head_dim +
-                                   5 * c->num_attn_heads * c->head_dim);
-        if (need > max_fn_scratch) max_fn_scratch = need;
-        // deltanet
-        int conv_dim = 2 * c->linear_num_key_heads * c->linear_key_head_dim +
-                       c->linear_num_value_heads * c->linear_value_head_dim;
-        need = (size_t)n * (3 * conv_dim + c->linear_num_value_heads * c->linear_value_head_dim +
-                            3 * c->linear_num_value_heads) +
-               (size_t)(c->linear_conv_kernel_dim - 1) * conv_dim +
-               (size_t)n * d;
-        if (need > max_fn_scratch) max_fn_scratch = need;
-        // ple
-        int state_len = (c->ple_conv_kernel_size - 1) * c->ngram_size;
-        need = (size_t)n * c->ple_embed_dim + (size_t)n * hc_dim * 3 + (size_t)n * d +
-               (size_t)(state_len + 3 * n) * hc_dim;
-        if (need > max_fn_scratch) max_fn_scratch = need;
-        // gated residual: normed + w + tmp + inject
-        need = (size_t)n * hc_dim + (size_t)n * c->hc_lowrank + (size_t)n * hc_dim +
-               (size_t)n * hc + (size_t)n * d;
-        if (need > max_fn_scratch) max_fn_scratch = need;
-        // moe: unique/idx/tok_ids/weights + router logits + expert workspace
-        need = (size_t)n * (size_t)(4 * c->num_experts_per_tok + c->num_experts +
-                                    3 * d + 3 * c->moe_intermediate_size) + 2;
-        if (need > max_fn_scratch) max_fn_scratch = need;
-    }
-    size_t scratch_bytes = (size_t)n * hc_dim * 2 + max_fn_scratch + (size_t)n * 1024;
-    float *scratch = xmalloc(scratch_bytes * sizeof(float));
+    size_t hidden = n * hc_dim;
+    size_t mixed_size = n * (2 * d + hc);
+    size_t workspace = forward_workspace(c, n);
+    float *scratch = xmalloc((hidden + mixed_size + workspace) * sizeof(float));
+    float *h = scratch;
+    float *mixed = h + hidden;
+    float *inject = mixed + n * d;
+    float *branch = inject + n * hc;
+    float *work = branch + n * d;
     int status = -1;
     ple_fetch fetch = {0};
-    // embed: gather + dequant
-    float *h = scratch; // [n, hc_dim]
-    float *h2 = h + (size_t)n * hc_dim;
-    {
-        // rows of embed for each token
-        int64_t *rows = xmalloc(n * sizeof(int64_t));
-        for (size_t i = 0; i < n; i++) {
-            if (tokens[i] < 0 || tokens[i] >= c->vocab_size) {
-                err_set(err, "token %lld out of range", (long long)tokens[i]);
-                free(rows);
-                free(scratch);
-                return -1;
-            }
-            rows[i] = tokens[i];
-        }
-        float *emb = xmalloc((size_t)n * d * sizeof(float));
-        if (read_dequant_rows(m, m->embed, rows, n, emb, m->cfg.group_size, err) != 0) {
-            free(rows);
-            free(emb);
-            free(scratch);
-            return -1;
-        }
-        free(rows);
-        // tile hc times
-        for (size_t t = 0; t < n; t++) {
-            for (int hh = 0; hh < hc; hh++) {
-                memcpy(h + ((size_t)t * hc + hh) * d, emb + (size_t)t * d, (size_t)d * sizeof(float));
-            }
-        }
-        free(emb);
-    }
-    if (dump_dir) {
-        char path[1024];
-        snprintf(path, sizeof(path), "%s/embed_n%zu.bin", dump_dir, n);
-        FILE *f = fopen(path, "wb");
-        if (f) {
-            fwrite(h, sizeof(float), (size_t)n * hc_dim, f);
-            fclose(f);
+
+    for (size_t i = 0; i < n; i++) {
+        if (tokens[i] < 0 || tokens[i] >= c->vocab_size) {
+            err_set(err, "token %lld out of range", (long long)tokens[i]);
+            goto out;
         }
     }
-    // per layer
-    
+    if (read_dequant_rows(m, m->embed, tokens, n, mixed, c->group_size, err) != 0) goto out;
+    for (size_t t = 0; t < n; t++)
+        for (int channel = 0; channel < hc; channel++)
+            memcpy(h + (t * hc + channel) * d, mixed + t * d, (size_t)d * sizeof(float));
+    dump_values(h, hidden, "embed_n%zu.bin", n);
+
     if (ple_fetch_start(&fetch, m, &m->layers[c->ple_layer], tokens, n, err) != 0) goto out;
-    float *fn_scratch = h2 + (size_t)n * hc_dim;
     for (int i = 0; i < c->n_layers; i++) {
         qlayer *l = &m->layers[i];
-        // ple first
         if (i == c->ple_layer) {
             if (ple_fetch_wait(&fetch, err) != 0) goto out;
-            ple_forward(m, l, h, fetch.rows, (int)n, fn_scratch);
+            ple_forward(m, l, h, fetch.rows, (int)n, work);
         }
-        // attention / deltanet with hyper connections
-        float *mixed = h2;               // [n, d]
-        float *x = mixed + (size_t)n * d; // [n, d]
-        float *inject = x + (size_t)n * d; // [n, hc]
-        float *attn_out = inject + (size_t)n * hc; // [n, d]
         gated_residual(h, l->ah_norm, l->ah_down, l->ah_up, l->ah_inject, hc, d,
-                       c->hc_lowrank, (int)n, mixed, inject, fn_scratch);
-        if (dump_dir) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/mixed_%02d_n%zu.bin", dump_dir, i, n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(mixed, sizeof(float), (size_t)n * d, f);
-                fclose(f);
-            }
-        }
-        
-        if (c->layer_types[i] == 1) {
-            attention_forward(m, l, mixed, (int)n, attn_out, fn_scratch);
-        } else {
-            
-            deltanet_forward(m, l, mixed, (int)n, attn_out, fn_scratch);
-        }
-        if (dump_dir) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/attn_%02d_n%zu.bin", dump_dir, i, n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(attn_out, sizeof(float), (size_t)n * d, f);
-                fclose(f);
-            }
-        }
-        
-        // h = hyper + attn_out * inject
-        for (int t = 0; t < (int)n; t++) {
-            for (int hh = 0; hh < hc; hh++) {
-                float inj = inject[(size_t)t * hc + hh];
-                for (int j = 0; j < d; j++) {
-                    h[((size_t)t * hc + hh) * d + j] += inj * attn_out[(size_t)t * d + j];
-                }
-            }
-        }
-        // moe with hyper connections
-        
+                       c->hc_lowrank, (int)n, mixed, inject, work);
+        dump_values(mixed, n * d, "mixed_%02d_n%zu.bin", i, n);
+        if (c->layer_types[i] == 1)
+            attention_forward(m, l, mixed, (int)n, branch, work);
+        else
+            deltanet_forward(m, l, mixed, (int)n, branch, work);
+        dump_values(branch, n * d, "attn_%02d_n%zu.bin", i, n);
+        add_residual(h, branch, inject, n, hc, d);
+
         gated_residual(h, l->mh_norm, l->mh_down, l->mh_up, l->mh_inject, hc, d,
-                       c->hc_lowrank, (int)n, mixed, inject, fn_scratch);
-        if (moe_forward(m, l, mixed, h, (int)n, attn_out, fn_scratch, err) != 0) goto out;
-        if (dump_dir) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/moe_%02d_n%zu.bin", dump_dir, i, n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(attn_out, sizeof(float), (size_t)n * d, f);
-                fclose(f);
-            }
-        }
-        
-        
-        for (int t = 0; t < (int)n; t++) {
-            for (int hh = 0; hh < hc; hh++) {
-                float inj = inject[(size_t)t * hc + hh];
-                for (int j = 0; j < d; j++) {
-                    h[((size_t)t * hc + hh) * d + j] += inj * attn_out[(size_t)t * d + j];
-                }
-            }
-        }
-        if (dump_dir) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/layer_%02d_n%zu.bin", dump_dir, i, n);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fwrite(h, sizeof(float), (size_t)n * hc_dim, f);
-                fclose(f);
-            }
-        }
+                       c->hc_lowrank, (int)n, mixed, inject, work);
+        if (moe_forward(m, l, mixed, h, (int)n, branch, work, err) != 0) goto out;
+        dump_values(branch, n * d, "moe_%02d_n%zu.bin", i, n);
+        add_residual(h, branch, inject, n, hc, d);
+        dump_values(h, hidden, "layer_%02d_n%zu.bin", i, n);
     }
-    // final mixer (no inject)
     gated_residual(h + (n - keep) * hc_dim, m->mix_norm, m->mix_down, m->mix_up, NULL, hc, d,
-                   c->hc_lowrank, (int)keep, h2, NULL, fn_scratch);
-    if (dump_dir) {
-        char path[1024];
-        snprintf(path, sizeof(path), "%s/layer_final_n%zu.bin", dump_dir, n);
-        FILE *f = fopen(path, "wb");
-        if (f) {
-            fwrite(h2, sizeof(float), keep * d, f);
-            fclose(f);
-        }
-    }
+                   c->hc_lowrank, (int)keep, mixed, NULL, work);
+    dump_values(mixed, keep * d, "layer_final_n%zu.bin", n);
     // lm_head
-    linear_forward(m->lm_head, (int)keep, (int)c->vocab_size, d, h2, logits, 64);
+    linear_forward(m->lm_head, (int)keep, (int)c->vocab_size, d, mixed, logits, 64);
     if (decode) m->stats.decode_calls++;
     else m->stats.prefill_calls++;
     status = 0;
@@ -1981,19 +1823,9 @@ qmodel *model_load(const char *dir, int io_workers, uint64_t expert_budget,
         if (expert_layout_init(m, i, &l->experts, err) != 0) goto fail;
         // hyper connections
         snprintf(nm, sizeof(nm), "model.layers.%d.attn_hyper_connection.hc_norm.weight", i);
-        if (mw_load_f32(&l->ah_norm, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-        {
-            const char *dd = getenv("QWEN_DUMP_DIR");
-            if (dd) {
-                char path[1024];
-                snprintf(path, sizeof(path), "%s/w_ah_norm_%d.bin", dd, i);
-                FILE *f = fopen(path, "wb");
-                if (f) {
-                    fwrite(l->ah_norm, sizeof(float), (size_t)128, f);
-                    fclose(f);
-                }
-            }
-        }
+        size_t norm_count;
+        if (mw_load_f32(&l->ah_norm, &norm_count, &m->ix, nm, err) != 0) goto fail;
+        dump_values(l->ah_norm, norm_count < 128 ? norm_count : 128, "w_ah_norm_%d.bin", i);
         snprintf(nm, sizeof(nm), "model.layers.%d.attn_hyper_connection.input_mix_weight_down.weight", i);
         if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
         snprintf(nm, sizeof(nm), "model.layers.%d.attn_hyper_connection.input_mix_weight_up.weight", i);

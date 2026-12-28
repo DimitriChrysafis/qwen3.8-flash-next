@@ -159,16 +159,20 @@ static void kth_largest(const float *x, int *idx, size_t n, size_t k) {
     }
 }
 
+#define TOPK_STACK_INTS 1024
+
 void kernel_topk_indices(const float *x, size_t n, size_t k, int *out) {
+    if (k == 0 || n == 0) return;
     if (k >= n) {
         for (size_t i = 0; i < n; i++) out[i] = (int)i;
         return;
     }
-    int *idx = xmalloc(n * sizeof(int));
+    int stack_idx[TOPK_STACK_INTS];
+    int *idx = n <= TOPK_STACK_INTS ? stack_idx : xmalloc(n * sizeof(int));
     for (size_t i = 0; i < n; i++) idx[i] = (int)i;
     kth_largest(x, idx, n, k);
     memcpy(out, idx, k * sizeof(int));
-    free(idx);
+    if (idx != stack_idx) free(idx);
 }
 
 void kernel_dequant_q4(const uint32_t *q, const float *scales,
@@ -422,11 +426,12 @@ static void task_sgemm(int M, int N, int K, const float *A, const float *W, floa
     BLASSetThreading(before);
 }
 
+#define Q4_SCALES_STACK 128
+
 // decoding a row costs the same for any number of tokens, so larger batches
 // decode a few rows at a time and hand them to sgemm
-static void q4_unpacked(const q4_job *j, int first, int last) {
+static void q4_unpacked(const q4_job *j, int first, int last, float *scales, float *biases) {
     int groups = j->K / j->group_size;
-    float scales[groups], biases[groups];
     float *dense = xmalloc((size_t)Q4_UNPACK_ROWS * j->K * sizeof(float));
     for (int at = first; at < last; at += Q4_UNPACK_ROWS) {
         int rows = last - at < Q4_UNPACK_ROWS ? last - at : Q4_UNPACK_ROWS;
@@ -448,16 +453,8 @@ static void q4_unpacked(const q4_job *j, int first, int last) {
     free(dense);
 }
 
-static void q4_rows(void *context, size_t chunk) {
-    const q4_job *j = context;
+static void q4_fixed(const q4_job *j, int first, int last, float *scales, float *biases) {
     int groups = j->K / j->group_size;
-    int first = (int)chunk * j->chunk;
-    int last = first + j->chunk < j->N ? first + j->chunk : j->N;
-    if (j->M >= Q4_UNPACK_MIN) {
-        q4_unpacked(j, first, last);
-        return;
-    }
-    float scales[groups], biases[groups];
     for (int n = first; n < last; n++) {
         row_scales(j, n, scales, biases);
         const uint8_t *w = (const uint8_t *)(j->W + (size_t)n * (j->K / 8));
@@ -479,6 +476,22 @@ static void q4_rows(void *context, size_t chunk) {
     }
 }
 
+static void q4_rows(void *context, size_t chunk) {
+    const q4_job *j = context;
+    int groups = j->K / j->group_size;
+    int first = (int)chunk * j->chunk;
+    int last = first + j->chunk < j->N ? first + j->chunk : j->N;
+    float local[2 * Q4_SCALES_STACK];
+    float *buffer = groups <= Q4_SCALES_STACK ? local : xmalloc(2 * (size_t)groups * sizeof(float));
+    if (j->M >= Q4_UNPACK_MIN)
+        q4_unpacked(j, first, last, buffer, buffer + groups);
+    else
+        q4_fixed(j, first, last, buffer, buffer + groups);
+    if (buffer != local) free(buffer);
+}
+
+#define Q4_DECODE_STACK_BYTES (32 * 1024)
+
 static void run_q4(q4_job *job, int threaded) {
     if (job->M <= 0 || job->N <= 0) return;
     if (job->group_size % 32) {
@@ -487,8 +500,11 @@ static void run_q4(q4_job *job, int threaded) {
     }
     int groups = job->K / job->group_size, unpack = job->M >= Q4_UNPACK_MIN;
     size_t row = (size_t)groups * 2 * sizeof(float) + (size_t)job->K * 2;
-    float *steps = xmalloc(unpack ? 0 : job->M * row);
+    size_t need = unpack ? 0 : (size_t)job->M * row;
+    _Alignas(16) float stack_space[Q4_DECODE_STACK_BYTES / sizeof(float)];
+    float *steps = NULL;
     if (!unpack) {
+        steps = need <= sizeof(stack_space) ? stack_space : xmalloc(need);
         float *sums = steps + (size_t)job->M * groups;
         uint8_t *fixed = (uint8_t *)(sums + (size_t)job->M * groups);
         for (int m = 0; m < job->M; m++)
@@ -511,7 +527,7 @@ static void run_q4(q4_job *job, int threaded) {
     } else {
         q4_rows(job, 0);
     }
-    free(steps);
+    if (steps && steps != stack_space) free(steps);
 }
 
 void gemm_q4(int M, int N, int K, const float *A, const uint32_t *W,
@@ -528,23 +544,39 @@ void gemm_q4_serial(int M, int N, int K, const float *A, const uint32_t *W, cons
     run_q4(&job, 0);
 }
 
+#define CONV_TAPS_STACK 2048
+#define CONV_ONFLY_ROWS 4
+
 void kernel_conv1d_depthwise(const float *x, size_t seq, size_t ch,
                              const uint16_t *w, size_t k, size_t d,
                              size_t first, float *y) {
-    float *taps = xmalloc(k * ch * sizeof(float));
-    for (size_t i = 0; i < k; i++)
-        for (size_t c = 0; c < ch; c++) taps[i * ch + c] = bf16_to_f32(w[c * k + i]);
-    memset(y, 0, (seq - first) * ch * sizeof(float));
+    size_t rows = seq > first ? seq - first : 0;
+    if (rows == 0) return;
+    float taps_stack[CONV_TAPS_STACK];
+    float *taps = NULL;
+    if (ch == 0 || k <= (size_t)CONV_TAPS_STACK / ch) taps = taps_stack;
+    else if (rows > CONV_ONFLY_ROWS) taps = xmalloc(k * ch * sizeof(float));
+    if (taps) {
+        for (size_t i = 0; i < k; i++)
+            for (size_t c = 0; c < ch; c++) taps[i * ch + c] = bf16_to_f32(w[c * k + i]);
+    }
+    memset(y, 0, rows * ch * sizeof(float));
     for (size_t t = first; t < seq; t++) {
         float *row = y + (t - first) * ch;
         for (size_t i = 0; i < k; i++) {
             size_t back = (k - 1 - i) * d;
             if (back > t) continue;
-            const float *src = x + (t - back) * ch, *tap = taps + i * ch;
-            for (size_t c = 0; c < ch; c++) row[c] += src[c] * tap[c];
+            const float *src = x + (t - back) * ch;
+            if (taps) {
+                const float *tap = taps + i * ch;
+                for (size_t c = 0; c < ch; c++) row[c] += src[c] * tap[c];
+            } else {
+                for (size_t c = 0; c < ch; c++)
+                    row[c] += src[c] * bf16_to_f32(w[c * k + i]);
+            }
         }
     }
-    free(taps);
+    if (taps && taps != taps_stack) free(taps);
 }
 
 void kernel_delta_step(float *state, const float *q, const float *k,

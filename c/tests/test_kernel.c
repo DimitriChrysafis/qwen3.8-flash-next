@@ -92,30 +92,44 @@ static void test_silu_softmax_l2(void) {
     CHECK(fabsf(n2 - 1.0f) < 1e-5f);
 }
 
+static void check_topk_set(const float *x, size_t n, size_t k, const int *idx) {
+    unsigned char *used = xcalloc(n ? n : 1, 1);
+    float chosen_min = 1e30f, unchosen_max = -1e30f;
+    for (size_t i = 0; i < k; i++) {
+        CHECK(idx[i] >= 0 && (size_t)idx[i] < n);
+        if (idx[i] < 0 || (size_t)idx[i] >= n) continue;
+        CHECK(!used[idx[i]]);
+        used[idx[i]] = 1;
+        if (x[idx[i]] < chosen_min) chosen_min = x[idx[i]];
+    }
+    for (size_t j = 0; j < n; j++)
+        if (!used[j] && x[j] > unchosen_max) unchosen_max = x[j];
+    if (k > 0 && k < n) CHECK(chosen_min >= unchosen_max - 1e-6f);
+    free(used);
+}
+
 static void test_topk(void) {
     uint64_t st = 17;
-    float x[512];
-    int idx[512];
-    for (int i = 0; i < 512; i++) x[i] = frand(&st) * 10;
-    const size_t ks[] = {1, 3, 10, 64, 512};
-    for (size_t ki = 0; ki < sizeof(ks) / sizeof(ks[0]); ki++) {
-        size_t k = ks[ki];
-        kernel_topk_indices(x, 512, k, idx);
-        // verify: min(chosen) >= max(unchosen)
-        int used[512] = {0};
-        float chosen_min = 1e30f, unchosen_max = -1e30f;
-        for (size_t i = 0; i < k; i++) {
-            CHECK(idx[i] >= 0 && idx[i] < 512);
-            used[idx[i]] = 1;
-            if (x[idx[i]] < chosen_min) chosen_min = x[idx[i]];
+    const size_t ns[] = {1, 512, 1023, 1024, 1025, 4096};
+    for (size_t t = 0; t < sizeof(ns) / sizeof(ns[0]); t++) {
+        size_t n = ns[t];
+        float *x = xmalloc(n * sizeof(float));
+        int *idx = xmalloc(n * sizeof(int));
+        for (size_t i = 0; i < n; i++) x[i] = frand(&st) * 10;
+        const size_t ks[] = {1, 3, 10, 64, n - 1, n, n + 1};
+        for (size_t j = 0; j < sizeof(ks) / sizeof(ks[0]); j++) {
+            size_t k = ks[j];
+            kernel_topk_indices(x, n, k, idx);
+            check_topk_set(x, n, k > n ? n : k, idx);
         }
-        for (int j = 0; j < 512; j++) {
-            if (!used[j] && x[j] > unchosen_max) unchosen_max = x[j];
-        }
-        CHECK(chosen_min >= unchosen_max - 1e-6f);
-        // uniqueness
-        for (size_t i = 0; i < k; i++)
-            for (size_t j = i + 1; j < k; j++) CHECK(idx[i] != idx[j]);
+        memset(x, 0, n * sizeof(float));
+        kernel_topk_indices(x, n, n / 2, idx);
+        check_topk_set(x, n, n / 2, idx);
+        idx[0] = -1;
+        kernel_topk_indices(x, n, 0, idx);
+        CHECK(idx[0] == -1);
+        free(x);
+        free(idx);
     }
 }
 
@@ -306,30 +320,99 @@ static void test_gemm_q4_shapes(void) {
     free(Wd); free(C); free(ref);
 }
 
+static void check_gemm_q4_case(uint64_t *st, int M, int N, int K, int group) {
+    int groups = K / group;
+    float *A = xmalloc((size_t)M * K * sizeof(float));
+    uint32_t *W = xmalloc((size_t)N * K / 8 * sizeof(uint32_t));
+    float *scales = xmalloc((size_t)N * groups * sizeof(float));
+    float *biases = xmalloc((size_t)N * groups * sizeof(float));
+    float *Wd = xmalloc((size_t)N * K * sizeof(float));
+    float *C = xmalloc((size_t)M * N * sizeof(float));
+    float *ref = xmalloc((size_t)M * N * sizeof(float));
+    for (int i = 0; i < M * K; i++) A[i] = frand(st) * 2;
+    for (size_t i = 0; i < (size_t)N * K / 8; i++) {
+        uint32_t v = 0;
+        for (int b = 0; b < 32; b++) v |= (uint32_t)(frand(st) > 0) << b;
+        W[i] = v;
+    }
+    for (int i = 0; i < N * groups; i++) {
+        scales[i] = 0.05f + fabsf(frand(st)) * 0.2f;
+        biases[i] = frand(st);
+    }
+    kernel_dequant_q4(W, scales, biases, (size_t)N, (size_t)K, (size_t)group, Wd);
+    gemm_fp32(M, N, K, A, Wd, ref);
+    float size = 0;
+    for (int i = 0; i < M * N; i++) size += ref[i] * ref[i] / (M * N);
+    float tol = 5e-4f * sqrtf(size) + 1e-3f;
+    gemm_q4(M, N, K, A, W, scales, biases, group, C);
+    for (int i = 0; i < M * N; i++) CHECK(fabsf(C[i] - ref[i]) <= tol);
+    gemm_q4_serial(M, N, K, A, W, scales, biases, 0, group, C);
+    for (int i = 0; i < M * N; i++) CHECK(fabsf(C[i] - ref[i]) <= tol);
+    free(A);
+    free(W);
+    free(scales);
+    free(biases);
+    free(Wd);
+    free(C);
+    free(ref);
+}
+
+static void test_gemm_q4_fallbacks(void) {
+    uint64_t st = 103;
+    check_gemm_q4_case(&st, 1, 4, 14336, 32);  // decode workspace fits stack; heap scales
+    check_gemm_q4_case(&st, 1, 4, 14592, 32);  // decode workspace exceeds stack -> heap
+    check_gemm_q4_case(&st, 15, 4, 512, 64);   // top of the decode range
+    check_gemm_q4_case(&st, 16, 8, 2048, 32);  // first unpack batch size
+    check_gemm_q4_case(&st, 16, 4, 8192, 32);  // unpack with heap scales/biases
+}
+
+static void check_conv_case(uint64_t *st, size_t seq, size_t ch, size_t k, size_t d,
+                            size_t first) {
+    float *x = xmalloc(seq * ch * sizeof(float));
+    uint16_t *w = xmalloc(ch * k * sizeof(uint16_t));
+    float *y = xmalloc(seq * ch * sizeof(float));
+    float *ref = xmalloc(seq * ch * sizeof(float));
+    for (size_t i = 0; i < seq * ch; i++) x[i] = frand(st);
+    for (size_t i = 0; i < ch * k; i++) w[i] = f32_to_bf16(frand(st));
+    for (size_t t = 0; t < seq; t++)
+        for (size_t c = 0; c < ch; c++) {
+            float acc = 0;
+            for (size_t i = 0; i < k; i++) {
+                long long src = (long long)t - (long long)(k - 1 - i) * (long long)d;
+                if (src >= 0 && src < (long long)seq)
+                    acc += x[(size_t)src * ch + c] * bf16_to_f32(w[c * k + i]);
+            }
+            ref[t * ch + c] = acc;
+        }
+    kernel_conv1d_depthwise(x, seq, ch, w, k, d, first, y);
+    size_t rows = seq > first ? seq - first : 0;
+    for (size_t i = 0; i < rows * ch; i++)
+        CHECK(close_enough(y[i], ref[first * ch + i], 1e-6f));
+    free(x);
+    free(w);
+    free(y);
+    free(ref);
+}
+
 static void test_conv1d(void) {
     uint64_t st = 41;
-    enum { SEQ = 9, CH = 5, K = 4, D = 3 };
-    float x[SEQ * CH], wf[CH * K], y[SEQ * CH], ref[SEQ * CH];
-    uint16_t w[CH * K];
-    for (int i = 0; i < SEQ * CH; i++) x[i] = frand(&st);
-    for (int i = 0; i < CH * K; i++) {
-        wf[i] = frand(&st);
-        w[i] = f32_to_bf16(wf[i]);
+    check_conv_case(&st, 9, 5, 4, 3, 0);
+    check_conv_case(&st, 9, 5, 4, 3, 6);
+    check_conv_case(&st, 6, 1024, 2, 1, 0); // k*ch == stack capacity
+    check_conv_case(&st, 6, 1024, 2, 3, 2); // stack taps with dilation/offset
+    check_conv_case(&st, 5, 2048, 2, 1, 4); // large taps, one output row (on-the-fly)
+    check_conv_case(&st, 8, 2048, 2, 2, 4); // large taps, four output rows (on-the-fly limit)
+    check_conv_case(&st, 9, 2048, 3, 1, 0); // large taps, many rows (heap taps)
+    // zero output rows leave y untouched
+    {
+        float x[6] = {0};
+        uint16_t w[4] = {0};
+        float y[2] = {7.0f, 9.0f};
+        kernel_conv1d_depthwise(x, 3, 2, w, 2, 1, 3, y);
+        CHECK(y[0] == 7.0f && y[1] == 9.0f);
+        kernel_conv1d_depthwise(x, 2, 2, w, 2, 1, 3, y);
+        CHECK(y[0] == 7.0f && y[1] == 9.0f);
     }
-    kernel_conv1d_depthwise(x, SEQ, CH, w, K, D, 0, y);
-    for (int t = 0; t < SEQ; t++)
-        for (int c = 0; c < CH; c++) {
-            float acc = 0;
-            for (int i = 0; i < K; i++) {
-                long long src = (long long)t - (long long)(K - 1 - i) * D;
-                if (src >= 0 && src < SEQ)
-                    acc += x[src * CH + c] * bf16_to_f32(w[c * K + i]);
-            }
-            ref[t * CH + c] = acc;
-        }
-    for (int i = 0; i < SEQ * CH; i++) CHECK(close_enough(y[i], ref[i], 1e-6f));
-    kernel_conv1d_depthwise(x, SEQ, CH, w, K, D, 6, y);
-    for (int i = 0; i < (SEQ - 6) * CH; i++) CHECK(close_enough(y[i], ref[6 * CH + i], 1e-6f));
 }
 
 static void test_delta_step(void) {
@@ -364,6 +447,7 @@ int main(void) {
     RUN_TEST(test_gemm_bf16);
     RUN_TEST(test_gemm_q4);
     RUN_TEST(test_gemm_q4_shapes);
+    RUN_TEST(test_gemm_q4_fallbacks);
     RUN_TEST(test_conv1d);
     RUN_TEST(test_delta_step);
     return test_summary("kernel");

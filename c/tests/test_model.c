@@ -34,9 +34,10 @@ typedef struct {
     size_t n; // element count
 } tplan;
 
-static void build_tiny_dir(const char *dir) {
+static void build_tiny_dir(const char *dir, int HC) {
     mkdir(dir, 0700);
-    enum { D = 32, HC = 4, HCD = 128, LR = 32, VOCAB = 64, LAYERS = 2 };
+    enum { D = 32, LR = 32, VOCAB = 64, LAYERS = 2 };
+    const int HCD = HC * D;
     enum { CONV_DIM = 48, VALUE_DIM = 32 };
     // geometry
     ngram_geo ng;
@@ -283,7 +284,7 @@ static void build_tiny_dir(const char *dir) {
             "\"linear_key_head_dim\":8,\"linear_value_head_dim\":16,"
             "\"linear_conv_kernel_dim\":4,\"num_experts\":4,\"num_experts_per_tok\":2,"
             "\"moe_intermediate_size\":32,\"shared_expert_intermediate_size\":32,"
-            "\"hc_count\":4,\"hc_lowrank\":32,\"ple_layer_ids\":[1],"
+            "\"hc_count\":%d,\"hc_lowrank\":32,\"ple_layer_ids\":[1],"
             "\"ple_embed_dim\":64,\"ple_conv_kernel_size\":2,\"ngram_size\":3,"
             "\"heads_per_ngram\":1,\"ngram_vocab_size_base\":31,"
             "\"make_ngram_vocab_size_divisible_by\":8,\"split_ngram_parts\":2,"
@@ -293,7 +294,7 @@ static void build_tiny_dir(const char *dir) {
             "\"rope_parameters\":{\"rope_theta\":10000.0,"
             "\"partial_rotary_factor\":0.5},\"rms_norm_eps\":1e-6,"
             "\"tie_word_embeddings\":false},\"vision_config\":{},\"quantization\":{"
-            "\"group_size\":32,\"bits\":4}}");
+            "\"group_size\":32,\"bits\":4}}", HC);
     fclose(f);
 }
 
@@ -344,17 +345,7 @@ static int run_forward(qmodel *m, int dump) {
     return 0;
 }
 
-int main(int argc, char **argv) {
-    const char *dir = NULL;
-    int dump = 0;
-    if (argc > 1) {
-        dir = argv[1];
-        dump = 1;
-    }
-    if (!dir) {
-        dir = "/tmp/qwen_tiny_c";
-        build_tiny_dir(dir);
-    }
+static int check_model(const char *dir, int dump) {
     err_t err = {0};
     qmodel *m = model_load(dir, 4, 1ull << 20, 1ull << 20, &err);
     if (!m) {
@@ -371,4 +362,13 @@ int main(int argc, char **argv) {
     }
     model_free(m);
     return rc;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1) return check_model(argv[1], 1);
+    const char *dir = "/tmp/qwen_tiny_c";
+    build_tiny_dir(dir, 4);
+    if (check_model(dir, 0)) return 1;
+    build_tiny_dir("/tmp/qwen_tiny_c_hc2", 2);
+    return check_model("/tmp/qwen_tiny_c_hc2", 0);
 }

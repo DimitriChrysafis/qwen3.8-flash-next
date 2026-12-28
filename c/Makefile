@@ -6,7 +6,9 @@ LDLIBS = -framework Accelerate -licucore
 OBJDIR = build
 LIBOBJ = $(patsubst src/%.c,$(OBJDIR)/%.o,$(filter-out src/main.c,$(wildcard src/*.c)))
 
-all:
+BIN = qwen38
+
+all: $(BIN)
 
 $(OBJDIR):
 	mkdir -p $(OBJDIR)
@@ -16,16 +18,10 @@ $(OBJDIR)/%.o: src/%.c | $(OBJDIR)
 
 -include $(wildcard $(OBJDIR)/*.d)
 
-BIN = qwen38
-SRC = src/json.c src/safetensors.c src/reader.c src/cache.c src/kernel.c \
-      src/ngram.c src/model.c src/tokenizer.c src/chat.c src/main.c
-
-all: $(BIN)
-
-$(BIN): $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRC))
+$(BIN): $(LIBOBJ) $(OBJDIR)/main.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-TESTS = test_json test_safetensors test_reader test_cache test_kernel test_model test_tokenizer test_chat
+TESTS = test_json test_safetensors test_reader test_cache test_kernel test_model test_tokenizer test_chat test_sampling
 
 test: $(TESTS)
 	@for t in $(TESTS); do ./$$t || exit 1; done
@@ -34,9 +30,9 @@ parity: test_model
 	@./test_model
 
 test_%: tests/test_%.c $(LIBOBJ) | $(OBJDIR)
-	$(CC) $(CFLAGS) -o $@ $< $(LIBOBJ) $(LDLIBS)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -MF $(OBJDIR)/$@.d -o $@ $< $(LIBOBJ) $(LDLIBS)
 
 clean:
 	rm -rf $(OBJDIR) $(TESTS) $(BIN)
 
-.PHONY: all test clean
+.PHONY: all test parity clean
