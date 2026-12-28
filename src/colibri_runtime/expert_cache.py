@@ -213,6 +213,7 @@ class ExpertCache:
         nbytes: int | None = None,
         pin: bool = False,
         hot: bool = False,
+        score: float = 0.0,
     ) -> bool:
         size = int(nbytes if nbytes is not None else getattr(value, "nbytes", 1))
         if size < 0:
@@ -252,7 +253,7 @@ class ExpertCache:
                 evictions += 1
 
             self._seq += 1
-            new_entry = _Entry(value, size, pin, hot, 1, monotonic(), self._seq, self._seq)
+            new_entry = _Entry(value, size, pin, hot, 1, monotonic(), self._seq, self._seq, score)
             self._items[key] = new_entry
             self._account(key, new_entry, 1)
             self.stats.evictions += evictions

@@ -463,7 +463,7 @@ class StreamedSparseMoeBlock(nn.Module):
         self.store.prepare(self.layer_idx, unique_ids)
         self.store.on_block_enter(self.layer_idx, x)
         self.store.record_route(self.layer_idx, routes)
-        self.store.lookahead.observe(self.layer_idx, logits)
+        self.store.lookahead.observe(self.layer_idx, logits, unique_ids)
         self.store.prefetch_predictions(self.layer_idx, unique_ids)
         slots = None
         if self.store.build_early and len(routes) == 1:

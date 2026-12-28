@@ -20,6 +20,7 @@ ExpertKey = tuple[int, int]
 
 HOT_ROUTES = 4
 LOOKAHEAD_RATE = 0.1
+MAX_RANK_CREDIT = 4
 DECAY_BITS = -math.log2(0.95)
 LOAD_CHUNK = 32
 PLE_WORKERS = 64
@@ -141,7 +142,8 @@ class RouteLookahead:
     def __init__(self, num_layers: int, num_experts: int) -> None:
         self._bias = np.zeros((num_layers, num_experts), dtype=np.float32)
         self._seen = [0] * num_layers
-        self._raw: dict[int, np.ndarray] = {}
+        self._forecasts: dict[int, tuple[np.ndarray, list[int]]] = {}
+        self._credit: list[list[int]] = [[] for _ in range(num_layers)]
         self._pending: tuple[int, mx.array] | None = None
 
     def propose(self, layer: int, logits: mx.array) -> None:
@@ -151,27 +153,40 @@ class RouteLookahead:
         pending = () if self._pending is None else (self._pending[1],)
         mx.async_eval(*pending, *others)
 
-    def take(self, layer: int, count: int) -> list[int]:
+    def take(self, layer: int, count: int, *, io_bound: bool = False) -> list[int]:
         pending, self._pending = self._pending, None
         if pending is None or pending[0] != layer:
             return []
         raw = self._centered(pending[1])
-        self._raw[layer] = raw
         scores = raw + self._bias[layer]
         count = min(count, scores.shape[1])
         best = np.argpartition(-scores, count - 1, axis=-1)[:, :count]
         if len(best) == 1:
             chosen = best[0]
-            return chosen[np.lexsort((chosen, -scores[0, chosen]))].tolist()
+            ranked = chosen[np.lexsort((chosen, -scores[0, chosen]))].tolist()
+            self._forecasts[layer] = raw, ranked
+            if len(self._credit[layer]) != count:
+                self._credit[layer] = [MAX_RANK_CREDIT // 2] * count
+            if io_bound:
+                return ranked
+            credit = self._credit[layer]
+            return [expert for rank, expert in enumerate(ranked) if credit[rank] >= 0]
+        self._forecasts[layer] = raw, []
         votes = np.bincount(best.reshape(-1))
         chosen = np.flatnonzero(votes)
         order = np.lexsort((-scores[:, chosen].max(0), -votes[chosen]))
         return chosen[order].tolist()
 
-    def observe(self, layer: int, logits: mx.array) -> None:
-        raw = self._raw.pop(layer, None)
-        if raw is None:
+    def observe(self, layer: int, logits: mx.array, selected: Sequence[int] = ()) -> None:
+        forecast = self._forecasts.pop(layer, None)
+        if forecast is None:
             return
+        raw, ranked = forecast
+        if ranked and len(selected):
+            credit = self._credit[layer]
+            for rank, expert in enumerate(ranked):
+                change = 1 if expert in selected else -1
+                credit[rank] = min(MAX_RANK_CREDIT, max(-MAX_RANK_CREDIT, credit[rank] + change))
         tokens = len(raw)
         self._seen[layer] += tokens
         rate = max(1 - (1 - LOOKAHEAD_RATE) ** tokens, tokens / self._seen[layer])
@@ -213,6 +228,9 @@ class ExpertStore:
         self.prefetch_count = max(0, prefetch)
         self.stats = StreamStats()
         self.lookahead = RouteLookahead(num_layers, num_experts)
+        self._last_step = time.perf_counter()
+        self._last_wait = 0.0
+        self._io_bound = False
         self._futures: dict[ExpertKey, ExpertLoad] = {}
         self._draining: list[ExpertLoad] = []
         self._future_prefetch: set[ExpertKey] = set()
@@ -438,11 +456,14 @@ class ExpertStore:
             if self._futures.pop(key, None) is None:
                 continue
             value = ExpertSlice(self.slab, slot, self._expert_bytes)
-            self.cache.put(key, value, value.nbytes, pin=key in self._pinned)
-            if self.cache.policy == "decay":
-                self.cache.rescore(key, float(self._heat[key]))
-            elif self.cache.policy == "adaptive":
-                self.cache.mark_hot(key, self._routes[key] >= HOT_ROUTES)
+            self.cache.put(
+                key,
+                value,
+                value.nbytes,
+                pin=key in self._pinned,
+                hot=self.cache.policy == "adaptive" and bool(self._routes[key] >= HOT_ROUTES),
+                score=float(self._heat[key]) if self.cache.policy == "decay" else 0.0,
+            )
             if load.prefetch:
                 self._future_prefetch.discard(key)
                 self._prefetched_ready.add(key)
@@ -535,7 +556,11 @@ class ExpertStore:
         self._ensure_open()
         layer = self._validate_key(layer, 0)[0]
         if self.prefetch_count and layer + 1 < self.num_layers:
-            guesses = self.lookahead.take(layer + 1, self.prefetch_count)
+            if layer == 0:
+                now, waited = time.perf_counter(), self.stats.wait_seconds
+                self._io_bound = 2 * (waited - self._last_wait) > now - self._last_step
+                self._last_step, self._last_wait = now, waited
+            guesses = self.lookahead.take(layer + 1, self.prefetch_count, io_bound=self._io_bound)
             self.request_many(layer + 1, guesses, prefetch=True)
 
     def snapshot(self) -> dict[str, Any]:
