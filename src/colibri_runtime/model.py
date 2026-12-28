@@ -114,6 +114,8 @@ class ModelArgs(BaseModelArgs):
         )
         if any(value < 1 for value in dimensions):
             raise ValueError("architecture dimensions must be positive")
+        if self.text.ngram_size < 2 or self.text.ngram_vocab_size_base < 2:
+            raise ValueError("invalid n-gram configuration")
         if self.text.num_experts_per_tok > self.text.num_experts:
             raise ValueError("num_experts_per_tok cannot exceed num_experts")
         if self.text.num_key_value_heads > self.text.num_attention_heads:
@@ -385,8 +387,8 @@ class GatedDeltaNet(nn.Module):
         mixed = self.in_proj_qkv(x)
         z = self.in_proj_z(x).reshape(bsz, seq, self.n_v, self.dv)
         b, a = self.in_proj_b(x), self.in_proj_a(x)
-        conv_input = mx.concatenate([state, mixed], 1)
-        state = mx.contiguous(conv_input[:, -(self.conv_kernel_size - 1) :])
+        conv_input = mx.concatenate([state, mixed], 1) if self.conv_kernel_size > 1 else mixed
+        state = mx.contiguous(conv_input[:, seq:])
         conv = nn.silu(self.conv1d(conv_input))
         q, k, v = mx.split(conv, [self.key_dim, 2 * self.key_dim], -1)
         q = _l2norm(q.reshape(bsz, seq, self.n_k, self.dk)) * self.dk**-0.5
@@ -455,8 +457,9 @@ class StreamedSparseMoeBlock(nn.Module):
         self.store.lookahead.start(shared)
         mx.eval(idx, weights, logits)
         self.store.fence()
-        routes = np.asarray(idx).reshape(-1, self.top_k)
-        unique_ids = np.unique(routes).tolist()
+        routes = np.asarray(idx, dtype=np.int64).reshape(-1, self.top_k)
+        counts = np.bincount(routes.ravel())
+        unique_ids = np.flatnonzero(counts).tolist()
         self.store.prepare(self.layer_idx, unique_ids)
         self.store.on_block_enter(self.layer_idx, x)
         self.store.record_route(self.layer_idx, routes)
@@ -466,23 +469,20 @@ class StreamedSparseMoeBlock(nn.Module):
         if self.store.build_early and len(routes) == 1:
             slots = self.store.slots_before_read(self.layer_idx, unique_ids)
         if slots is None:
-            return self._batched(x, routes, unique_ids, weights, shared)
-        slots = np.array(slots)[np.searchsorted(unique_ids, routes[0])]
-        out = self.store.slab.mix(x, slots, weights, shared)
+            return self._batched(x, routes, counts, unique_ids, weights, shared)
+        by_expert = dict(zip(unique_ids, slots, strict=True))
+        out = self.store.slab.mix(x, [by_expert[e] for e in routes[0].tolist()], weights, shared)
         self.store.hold(self.layer_idx, unique_ids, [out])
         return out
 
-    def _batched(self, x, routes, unique_ids, weights, shared):
+    def _batched(self, x, routes, counts, unique_ids, weights, shared):
         flat_x = x.reshape(-1, x.shape[-1])
         order = np.argsort(routes, axis=None, kind="stable")
-        starts = np.searchsorted(routes.reshape(-1), unique_ids, sorter=order)
-        counts = np.diff(starts, append=routes.size)
-        lookup = {expert: i for i, expert in enumerate(unique_ids)}
+        starts = np.cumsum(counts) - counts
         positions = []
         results = []
         for experts, slots in self.store.iter_ready(self.layer_idx, unique_ids):
-            members = [lookup[expert] for expert in experts]
-            start, count, slots = starts[members], counts[members], np.array(slots)
+            start, count, slots = starts[experts], counts[experts], np.array(slots)
             ready = []
             for bit in range(int(count.max()).bit_length()):
                 size = 1 << bit
@@ -586,25 +586,25 @@ class StreamedNGramEmbedding(nn.Module):
         self.ngram_heads_vocab_sizes = mx.array(sizes, dtype=mx.int64)
         self.ngram_heads_offsets = mx.array(offsets, dtype=mx.int64)
 
-    def _shift_right(self, ids, shift):
-        pos = np.arange(ids.shape[1])
-        last_eos = np.maximum.accumulate(np.where(ids == self.eos_token_id, pos, -1), axis=1)
-        start = np.pad(last_eos[:, :-1], ((0, 0), (1, 0)), constant_values=-1) + 1
-        shifted = ids[:, np.maximum(pos - shift, 0)]
-        return np.where(pos - start >= shift, shifted, self.eos_token_id)
-
     def indices(self, history, count):
-        history = history.astype(np.int64)
+        history = np.asarray(history, dtype=np.int64)
+        context = self.ngram_size - 1
+        if history.shape[1] < context + count:
+            pad = context + count - history.shape[1]
+            history = np.pad(history, ((0, 0), (pad, 0)), constant_values=self.eos_token_id)
         multipliers = np.asarray(self.layer_multipliers)
         sizes = np.asarray(self.ngram_heads_vocab_sizes)
         offsets = np.asarray(self.ngram_heads_offsets)
-        mixed = history * multipliers[0]
-        blocks = []
+        mixed = history[:, -count:] * multipliers[0]
+        valid = np.ones(mixed.shape, dtype=bool)
+        rows = np.empty((*mixed.shape, self.ngram_heads), dtype=np.int64)
         for shift in range(1, self.ngram_size):
-            mixed = mixed ^ (self._shift_right(history, shift) * multipliers[shift])
+            prior = history[:, -count - shift : -shift]
+            valid &= prior != self.eos_token_id
+            mixed ^= np.where(valid, prior, self.eos_token_id) * multipliers[shift]
             heads = slice((shift - 1) * self.heads_per_ngram, shift * self.heads_per_ngram)
-            blocks.append(mixed[..., None] % sizes[heads] + offsets[heads])
-        return np.concatenate(blocks, -1)[:, -count:]
+            rows[..., heads] = mixed[..., None] % sizes[heads] + offsets[heads]
+        return rows
 
     def __call__(self, gid):
         return self.store.get_rows(gid).reshape(*gid.shape[:2], -1)
@@ -633,7 +633,9 @@ class PLELayer(nn.Module):
         )
 
     def _short_conv(self, x, cache):
-        seq, n = x.shape[1], self.short_conv_state_len
+        n = self.short_conv_state_len
+        if n == 0:
+            return nn.silu(self.conv1d(x))
         state = (
             cache[2]
             if cache is not None and cache[2] is not None
@@ -642,7 +644,7 @@ class PLELayer(nn.Module):
         full = mx.concatenate([state, x], 1)
         if cache is not None:
             cache[2] = mx.contiguous(full[:, -n:])
-        return nn.silu(self.conv1d(full[:, -(n + seq) :]))
+        return nn.silu(self.conv1d(full))
 
     def __call__(self, hidden, gid, cache):
         emb = self.ple_embedding(gid).astype(hidden.dtype)
@@ -693,7 +695,7 @@ class DecoderLayer(nn.Module):
 
     def __call__(self, h, rope, mask, cache, idx_cache, ple_gid):
         if self.ple is not None:
-            h = h + self.ple(h, ple_gid, cache)
+            h = h + self.ple(h, ple_gid, cache.cache if cache is not None else None)
         single = h.size == h.shape[-1]
         linear = self.layer_type == "linear_attention"
         if single and linear and cache is not None and cache[1] is not None:
@@ -733,6 +735,9 @@ class Qwen4ExpModel(nn.Module):
             int(args.head_dim * args.partial_rotary_factor), args.rope_theta
         )
         self.ple_layer = args.ple_layer_ids[0] - 1
+        self.first_attention = next(
+            (i for i, kind in enumerate(args.layer_types) if kind == "full_attention"), None
+        )
 
     def __call__(self, ids, cache=None, input_embeddings=None):
         if ids.ndim != 2 or ids.shape[0] < 1 or ids.shape[1] < 1:
@@ -742,13 +747,11 @@ class Qwen4ExpModel(nn.Module):
         h = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
         if cache is None:
             cache = [None] * len(self.layers)
-        first_attention = next(
-            (i for i, layer in enumerate(self.layers) if layer.layer_type == "full_attention"), None
-        )
-        attn_cache = cache[first_attention] if first_attention is not None else None
+        attn_cache = cache[self.first_attention] if self.first_attention is not None else None
         mask = create_attention_mask(h, [attn_cache] if attn_cache is not None else None)
         ctx_len = self.args.ngram_size - 1
-        pc = cache[self.ple_layer]
+        layer_cache = cache[self.ple_layer]
+        pc = layer_cache.cache if layer_cache is not None else None
         if pc is None or pc[3] is None:
             eos = _first_eos_token(self.args.eos_token_id)
             context = np.full((ids.shape[0], ctx_len), eos)
@@ -758,8 +761,7 @@ class Qwen4ExpModel(nn.Module):
         if pc is not None:
             pc[3] = mx.array(history[:, -ctx_len:], dtype=ids.dtype)
         ple_embedding = self.layers[self.ple_layer].ple.ple_embedding
-        ple_gid = ple_embedding.indices(history, ids.shape[1])
-        ple_embedding.store.prefetch_rows(ple_gid)
+        ple_gid = ple_embedding.store.prefetch_rows(ple_embedding.indices(history, ids.shape[1]))
         h = mx.tile(h, (1, 1, self.hc))
         experts = self.layers[0].mlp.store
         experts.build_early = True
@@ -810,6 +812,7 @@ class _AttnCache(KVCache):
     def __init__(self):
         super().__init__()
         self.indexer = _IndexerCache()
+        self.cache = [None] * 4
 
 
 class Model(nn.Module):

@@ -162,6 +162,19 @@ def _open(path: Path, direct: bool) -> int:
     return fd
 
 
+def _read_at(fd: int, length: int, offset: int) -> tuple[bytes, int]:
+    data = os.pread(fd, length, offset)
+    if len(data) == length:
+        return data, 1
+    chunks = [data]
+    received = len(data)
+    while chunks[-1] and received < length:
+        chunk = os.pread(fd, length - received, offset + received)
+        chunks.append(chunk)
+        received += len(chunk)
+    return b"".join(chunks), len(chunks)
+
+
 class SafeTensorIndex:
     def __init__(self, model_dir: str | Path, workers: int = 4, direct: bool = False) -> None:
         self.model_dir = Path(model_dir)
@@ -191,14 +204,14 @@ class SafeTensorIndex:
     def _parse(self, path: Path) -> None:
         fd = _open(path, self.direct)
         try:
-            raw = os.pread(fd, 8, 0)
+            raw, _ = _read_at(fd, 8, 0)
             if len(raw) != 8:
                 raise ValueError(f"truncated safetensors header: {path}")
             header_len = struct.unpack("<Q", raw)[0]
             file_size = os.fstat(fd).st_size
             if header_len > file_size - 8:
                 raise ValueError(f"truncated safetensors JSON: {path}")
-            header_raw = os.pread(fd, header_len, 8)
+            header_raw, _ = _read_at(fd, header_len, 8)
             if len(header_raw) != header_len:
                 raise ValueError(f"truncated safetensors JSON: {path}")
             header = json.loads(header_raw)
@@ -213,7 +226,7 @@ class SafeTensorIndex:
                     raise ValueError(f"invalid safetensors entry in {path}")
                 name = stored_name.removeprefix("language_model.")
                 dtype = meta.get("dtype")
-                if dtype not in NUMPY_DTYPES:
+                if not isinstance(dtype, str) or dtype not in NUMPY_DTYPES:
                     raise ValueError(f"unsupported safetensors dtype {dtype} for {name}")
                 offsets = meta.get("data_offsets")
                 shape_values = meta.get("shape")
@@ -262,12 +275,12 @@ class SafeTensorIndex:
 
     def _pread(self, info: TensorInfo, offset: int, nbytes: int) -> bytes:
         t0 = time.perf_counter()
-        data = os.pread(self._fd(info.path), nbytes, info.offset + offset)
+        data, calls = _read_at(self._fd(info.path), nbytes, info.offset + offset)
         dt = time.perf_counter() - t0
         if len(data) != nbytes:
             raise OSError(f"short pread for {info.name}: {len(data)} != {nbytes}")
         with self._lock:
-            self.stats.pread_calls += 1
+            self.stats.pread_calls += calls
             self.stats.bytes_read += len(data)
             self.stats.requested_bytes += nbytes
             self.stats.read_seconds += dt
@@ -319,23 +332,22 @@ class SafeTensorIndex:
                 self.stats.read_seconds += elapsed
                 self.stats.rows_read += len(requested)
             return self._numpy(data, info.dtype, (len(requested), *info.shape[1:]))
-        unique = sorted(set(requested))
-        raw: dict[int, bytes] = {}
-        start = prev = unique[0]
-        runs: list[tuple[int, int]] = []
-        for row in unique[1:]:
-            if row != prev + 1:
-                runs.append((start, prev + 1))
-                start = row
-            prev = row
-        runs.append((start, prev + 1))
         rb = info.row_bytes
-        for lo, hi in runs:
-            block = self._pread(info, lo * rb, (hi - lo) * rb)
-            for row in range(lo, hi):
-                begin = (row - lo) * rb
-                raw[row] = block[begin : begin + rb]
-        data = b"".join(raw[row] for row in requested)
+        if requested == list(range(requested[0], requested[0] + len(requested))):
+            data = self._pread(info, requested[0] * rb, len(requested) * rb)
+        else:
+            unique = sorted(set(requested))
+            raw: dict[int, memoryview] = {}
+            start = 0
+            for end in range(1, len(unique) + 1):
+                if end < len(unique) and unique[end] == unique[end - 1] + 1:
+                    continue
+                first = unique[start]
+                block = memoryview(self._pread(info, first * rb, (end - start) * rb))
+                for i in range(end - start):
+                    raw[first + i] = block[i * rb : (i + 1) * rb]
+                start = end
+            data = b"".join(raw[row] for row in requested)
         with self._lock:
             self.stats.rows_read += len(requested)
         return self._numpy(data, info.dtype, (len(requested), *info.shape[1:]))

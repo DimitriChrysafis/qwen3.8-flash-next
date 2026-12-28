@@ -11,8 +11,8 @@ from tiny import build_checkpoint
 from colibri_runtime.load import load_model
 
 
-def compare(root: Path) -> None:
-    build_checkpoint(root)
+def compare(root: Path, layer: int) -> None:
+    build_checkpoint(root, ple_layer_ids=[layer])
     binary = Path(__file__).resolve().parents[1] / "test_model"
     subprocess.run([binary, root, root], check=True)
     model, _ = load_model(root, expert_budget_bytes=1 << 20, ple_budget_bytes=1 << 16)
@@ -25,11 +25,13 @@ def compare(root: Path) -> None:
             actual = np.fromfile(root / f"qwen_{phase}_c.bin", np.float32).reshape(expected.shape)
             np.testing.assert_allclose(actual, expected, atol=0.01, rtol=0)
             np.testing.assert_array_equal(actual.argmax(-1), expected.argmax(-1))
-            print(f"{phase} max absolute difference {np.abs(actual - expected).max():.5f}")
+            error = np.abs(actual - expected).max()
+            print(f"PLE layer {layer}, {phase} max absolute difference {error:.5f}")
     finally:
         model.close()
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory() as temp:
-        compare(Path(temp))
+    for layer in (2, 3):
+        with TemporaryDirectory() as temp:
+            compare(Path(temp), layer)

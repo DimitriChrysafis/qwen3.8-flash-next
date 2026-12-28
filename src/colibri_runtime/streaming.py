@@ -99,23 +99,17 @@ class ExpertSlab:
             bits=self.bits,
         )
 
-    @staticmethod
-    def _ids(slots: Sequence[int] | np.ndarray) -> tuple[mx.array, mx.array]:
-        outer = np.asarray(slots, dtype=np.uint32)
-        return mx.array(np.stack([outer * 2, outer * 2 + 1])), mx.array(outer)
-
     def __call__(self, x: mx.array, slots: Sequence[int] | np.ndarray) -> mx.array:
-        return self._apply(x, *self._ids(slots))
+        return self._apply(x, mx.array(slots, dtype=mx.uint32))
 
-    def mix(self, x: mx.array, slots: np.ndarray, weights: mx.array, shared: mx.array) -> mx.array:
-        return self._compiled_mix(x, *self._ids(slots), weights, shared)
+    def mix(self, x: mx.array, slots: list[int], weights: mx.array, shared: mx.array) -> mx.array:
+        return self._compiled_mix(x, mx.array(slots, dtype=mx.uint32), weights, shared)
 
-    def _mix(
-        self, x: mx.array, inner: mx.array, outer: mx.array, weights: mx.array, shared: mx.array
-    ) -> mx.array:
-        return mix_experts(self._apply(x.reshape(1, 1, -1), inner, outer), weights, shared)
+    def _mix(self, x: mx.array, slots: mx.array, weights: mx.array, shared: mx.array) -> mx.array:
+        return mix_experts(self._apply(x.reshape(1, 1, -1), slots), weights, shared)
 
-    def _apply(self, x: mx.array, inner: mx.array, outer: mx.array) -> mx.array:
+    def _apply(self, x: mx.array, outer: mx.array) -> mx.array:
+        inner = mx.stack([outer * 2, outer * 2 + 1])
         gate, up = self._linear(x[None], self._inner, inner)
         return self._linear(nn.silu(gate) * up, self._outer, outer).astype(x.dtype)
 
@@ -583,6 +577,13 @@ class ExpertStore:
         self.close()
 
 
+@dataclass(slots=True)
+class _PLERows:
+    shape: tuple[int, ...]
+    rows: list[int]
+    inverse: np.ndarray
+
+
 class PLEStore:
     def __init__(
         self,
@@ -664,13 +665,14 @@ class PLEStore:
         if self._closed:
             raise RuntimeError("PLE store is closed")
 
-    def _as_ids(self, gids: mx.array | np.ndarray) -> np.ndarray:
+    def _plan(self, gids: mx.array | np.ndarray) -> _PLERows:
         ids = np.asarray(gids)
         if not np.issubdtype(ids.dtype, np.integer):
             raise TypeError("PLE row ids must be integers")
         if ids.size and (ids.min() < 0 or ids.max() >= self.n_shards * self.rows_per_shard):
             raise IndexError("PLE global row outside sharded table")
-        return ids.astype(np.int64, copy=False)
+        unique, inverse = np.unique(ids, return_inverse=True)
+        return _PLERows(ids.shape, unique.tolist(), inverse.reshape(-1))
 
     def _take_slot(self) -> int:
         if self._free:
@@ -728,52 +730,63 @@ class PLEStore:
             del self._loading[row]
             self.stats.prefetch_hits += prefetched
         self.stats.wait_seconds += time.perf_counter() - started
+        for row in rows:
+            self._slots.move_to_end(row)
         return [self._slots[row] for row in rows]
 
-    def prefetch_rows(self, gids: mx.array | np.ndarray) -> None:
+    def prefetch_rows(self, gids: mx.array | np.ndarray) -> _PLERows:
         self._ensure_open()
-        if not self.prefetch_count:
-            return
-        rows = np.unique(self._as_ids(gids)).tolist()
-        for row in rows:
-            if row in self._slots:
-                self._slots.move_to_end(row)
-        missing = [row for row in rows if row not in self._slots]
-        missing = missing[: self.capacity - len(self._loading)]
-        self._load(missing, True)
+        plan = self._plan(gids)
+        if self.prefetch_count:
+            available = self.capacity - len(self._loading)
+            missing = []
+            for row in plan.rows:
+                if row in self._slots:
+                    self._slots.move_to_end(row)
+                    if row not in self._loading:
+                        available -= 1
+                elif len(missing) < available:
+                    missing.append(row)
+            self._load(missing[:available], True)
+        return plan
 
-    def get_rows(self, gids: mx.array | np.ndarray) -> mx.array:
+    def get_rows(self, gids: mx.array | np.ndarray | _PLERows) -> mx.array:
         self._ensure_open()
-        ids = self._as_ids(gids)
-        unique, inverse = np.unique(ids, return_inverse=True)
-        rows = unique.tolist()
-        self.stats.rows_requested += ids.size
+        plan = gids if isinstance(gids, _PLERows) else self._plan(gids)
+        rows, inverse = plan.rows, plan.inverse
+        self.stats.rows_requested += inverse.size
         self.stats.unique_rows += len(rows)
-        parts = [np.empty((len(rows), *b.shape[1:]), dtype=b.dtype) for b in self._buffers]
         present = [i for i, row in enumerate(rows) if row in self._slots]
         absent = [i for i, row in enumerate(rows) if row not in self._slots]
         self._hits += sum(rows[i] not in self._loading for i in present)
         self._misses += len(absent)
-        self._copy(rows, present, parts)
-        for start in range(0, len(absent), self.capacity):
-            batch = absent[start : start + self.capacity]
-            self._load([rows[i] for i in batch], False)
-            self._copy(rows, batch, parts)
+        if not absent or (not present and len(rows) <= self.capacity):
+            if absent:
+                self._load(rows, False)
+            slots = self._finish(rows)
+            positions = np.asarray(slots, dtype=np.intp)[inverse]
+            parts = (buffer[positions] for buffer in self._buffers)
+        else:
+            staged = [np.empty((len(rows), *b.shape[1:]), dtype=b.dtype) for b in self._buffers]
+            self._copy(rows, present, staged)
+            for start in range(0, len(absent), self.capacity):
+                batch = absent[start : start + self.capacity]
+                self._load([rows[i] for i in batch], False)
+                self._copy(rows, batch, staged)
+            parts = (part[inverse] for part in staged)
         weights, *quantized = (
-            mx.array(part[inverse.reshape(-1)]).view(MLX_DTYPES[dtype])
+            mx.array(part).view(MLX_DTYPES[dtype])
             for part, dtype in zip(parts, self._dtypes, strict=True)
         )
         if quantized:
             weights = mx.dequantize(weights, *quantized, group_size=self.group_size, bits=self.bits)
-        return weights.reshape(*ids.shape, weights.shape[-1])
+        return weights.reshape(*plan.shape, weights.shape[-1])
 
     def _copy(self, rows: list[int], positions: list[int], parts: list[np.ndarray]) -> None:
         if not positions:
             return
         members = [rows[i] for i in positions]
         slots = self._finish(members)
-        for row in members:
-            self._slots.move_to_end(row)
         for part, buffer in zip(parts, self._buffers, strict=True):
             part[positions] = buffer[slots]
 

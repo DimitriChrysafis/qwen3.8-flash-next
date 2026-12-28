@@ -5,6 +5,7 @@ from tiny import build_checkpoint
 
 import colibri_runtime.storage as storage
 from colibri_runtime.load import load_model
+from colibri_runtime.model import StreamedNGramEmbedding, TextArgs
 
 EXPERT_BYTES = 3 * 32 * 64 // 2 + 2 * 32 * 2 * 4 + 64 * 1 * 4
 IDS = [2, 3, 4, 1, 5, 6, 9, 9, 12, 30, 31, 7, 8, 40]
@@ -27,8 +28,12 @@ def test_activations_and_caches_keep_checkpoint_dtype(tmp_path):
     model.close()
 
 
-def test_decode_matches_prefill(tmp_path):
-    build_checkpoint(tmp_path)
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"ple_layer_ids": [3]}, {"linear_conv_kernel_dim": 1, "ple_conv_kernel_size": 1}],
+)
+def test_decode_matches_prefill(tmp_path, overrides):
+    build_checkpoint(tmp_path, **overrides)
     model, _ = load_model(tmp_path, expert_budget_bytes=1 << 20, ple_budget_bytes=1 << 16)
     full = logits(model, [IDS])
     steps = logits(model, [[token] for token in IDS])
@@ -140,31 +145,37 @@ def test_graph_built_before_a_read_waits_for_it(tmp_path):
     np.testing.assert_array_equal(outputs[0], outputs[2])
 
 
-def test_ngram_rows_match_a_scalar_hash(tmp_path):
-    build_checkpoint(tmp_path)
-    model, _ = load_model(tmp_path, expert_budget_bytes=1 << 20, ple_budget_bytes=1 << 16)
-    embedding = model.model.layers[model.model.ple_layer].ple.ple_embedding
+@pytest.mark.parametrize("size", [2, 3, 5, 8])
+def test_ngram_rows_match_a_scalar_hash(size):
+    args = TextArgs(
+        ngram_size=size,
+        heads_per_ngram=3,
+        ngram_vocab_size_base=11,
+        vocab_size=500,
+        eos_token_id=[1, 2],
+    )
+    embedding = StreamedNGramEmbedding(args, 0, None)
     eos = embedding.eos_token_id
     multipliers = embedding.layer_multipliers.tolist()
     sizes = embedding.ngram_heads_vocab_sizes.tolist()
     offsets = embedding.ngram_heads_offsets.tolist()
-    history = [eos, 5, 9, eos, 3, 7, 7, 2]
-    rows = embedding.indices(np.array([history]), 6)[0].tolist()
-    for position, got in enumerate(rows, start=2):
-        window = []
-        for token in reversed(history[: position + 1]):
-            if eos in window[1:]:
-                token = eos
-            window.append(token)
-        mixed = window[0] * multipliers[0]
-        expected = []
-        for shift in range(1, embedding.ngram_size):
-            mixed ^= (window[shift] if shift < len(window) else eos) * multipliers[shift]
-            for head in range(embedding.heads_per_ngram):
-                k = (shift - 1) * embedding.heads_per_ngram + head
-                expected.append(mixed % sizes[k] + offsets[k])
-        assert got == expected
-    model.close()
+    history = np.array([[eos, 5, 9, eos, eos, 7, 7, 2], [4, 2, 6, 5, 8, 9, 3, eos]])
+    for count in (1, 3, history.shape[1]):
+        rows = embedding.indices(history, count)
+        for tokens, batch in zip(history.tolist(), rows.tolist(), strict=True):
+            for pos, got in enumerate(batch, start=len(tokens) - count):
+                mixed = tokens[pos] * multipliers[0]
+                expected = []
+                window = tokens[:pos][::-1]
+                if eos in window:
+                    window = window[: window.index(eos)]
+                window.extend([eos] * size)
+                for shift in range(1, size):
+                    mixed ^= window[shift - 1] * multipliers[shift]
+                    for head in range(embedding.heads_per_ngram):
+                        k = (shift - 1) * embedding.heads_per_ngram + head
+                        expected.append(mixed % sizes[k] + offsets[k])
+                assert got == expected
 
 
 def test_ple_rows_survive_a_tiny_budget(tmp_path):

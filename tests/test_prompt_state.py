@@ -86,3 +86,28 @@ def test_state_from_another_model_is_rejected(model, tmp_path):
     norm.weight = norm.weight + 1
     with pytest.raises(ValueError, match="not saved from this model"):
         PromptState.load(tmp_path / "prompt.state", model)
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"ple_layer_ids": [3]}, {"linear_conv_kernel_dim": 1, "ple_conv_kernel_size": 1}]
+)
+def test_rewind_and_resume_preserve_embedding_context(tmp_path, overrides):
+    build_checkpoint(tmp_path, **overrides)
+    model, _ = load_model(tmp_path, expert_budget_bytes=1 << 20, ple_budget_bytes=1 << 16)
+    try:
+        state = state_at(model, 9)
+        state.save(tmp_path / "saved.state", model)
+        loaded = PromptState.load(tmp_path / "saved.state", model)
+        mark = state.mark()
+        expected = last_logits(model, state, PROMPT[:10])
+        np.testing.assert_array_equal(last_logits(model, loaded, PROMPT[:10]), expected)
+        for _ in range(2):
+            state.rewind(mark)
+            state.append(model, [45, 1, 1, 6])
+            state.rewind(mark)
+            np.testing.assert_array_equal(last_logits(model, state, PROMPT[:10]), expected)
+        if overrides.get("linear_conv_kernel_dim") == 1:
+            assert state.cache[0][0].shape[1] == 0
+            assert state.cache[1][2] is None
+    finally:
+        model.close()

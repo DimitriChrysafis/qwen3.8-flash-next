@@ -101,16 +101,43 @@ def test_python_row_reader_matches_native_path(tmp_path, monkeypatch):
         assert index.snapshot()["pread_calls"] == 1
 
 
-def test_index_rejects_overlapping_tensor_ranges(tmp_path):
+@pytest.mark.parametrize("rows", [[0, 1, 2, 3], [3, 1, 3, 0]])
+def test_partial_reads_of_headers_and_rows(tmp_path, monkeypatch, rows):
+    data = np.arange(128, dtype=np.float32).reshape(4, 32)
+    path = tmp_path / "model.safetensors"
+    save_file({"weight": data}, path)
+    pread = os.pread
+    calls = []
+
+    def partial(fd, length, offset):
+        calls.append(offset)
+        return pread(fd, min(length, 7), offset)
+
+    monkeypatch.setattr(storage, "_rowio", None)
+    monkeypatch.setattr(os, "pread", partial)
+    with SafeTensorIndex(tmp_path) as index:
+        calls.clear()
+        np.testing.assert_array_equal(index.read_rows_numpy("weight", rows), data[rows])
+        assert index.snapshot()["pread_calls"] == len(calls) > 1
+        assert index.snapshot()["bytes_read"] == len(set(rows)) * data.strides[0]
+        path.write_bytes(path.read_bytes()[:-1])
+        with pytest.raises(OSError, match="short pread"):
+            index.read_tensor("weight")
+
+
+@pytest.mark.parametrize(
+    ("dtype", "error"), [("U8", "overlapping"), ([], "unsupported safetensors dtype")]
+)
+def test_index_rejects_invalid_metadata(tmp_path, dtype, error):
     header = {
-        "first": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
+        "first": {"dtype": dtype, "shape": [4], "data_offsets": [0, 4]},
         "second": {"dtype": "U8", "shape": [2], "data_offsets": [2, 4]},
     }
     encoded = json.dumps(header).encode()
     (tmp_path / "invalid.safetensors").write_bytes(
         struct.pack("<Q", len(encoded)) + encoded + b"\0" * 4
     )
-    with pytest.raises(ValueError, match="overlapping"):
+    with pytest.raises(ValueError, match=error):
         SafeTensorIndex(tmp_path)
 
 
@@ -263,6 +290,29 @@ def test_ple_only_requested_rows_dequant_and_local_prefetch(tmp_path):
         store.close()
         with pytest.raises(RuntimeError):
             store._pool.load(0, [0], [0])
+
+
+@pytest.mark.parametrize("slots", [1, 2, 5, 16])
+@pytest.mark.parametrize("prefetch", [0, 8])
+def test_ple_mixed_hits_and_misses_preserve_row_order(tmp_path, slots, prefetch):
+    _, ple = tiny_file(tmp_path)
+    expected = expected_rows(ple, np.arange(len(ple)))
+    rng = np.random.default_rng(98)
+    with SafeTensorIndex(tmp_path) as index, ple_store(index, slots, prefetch) as store:
+        for count in (0, 1, 2, 4, 9, 3, 16, 1, 5, 2):
+            ids = rng.integers(0, len(ple), size=(2, count))
+            if count:
+                ids[:, -1] = 9
+            loads = store.stats.loads
+            missing = set(ids.flat).difference(store._slots)
+            plan = store.prefetch_rows(ids)
+            for request in (plan, ids):
+                result = np.asarray(store.get_rows(request))
+                if request is plan:
+                    assert store.stats.loads - loads == len(missing)
+                np.testing.assert_array_equal(result, expected[ids])
+                assert not store._loading
+                assert len(set(store._slots.values())) == len(store._slots) <= slots
 
 
 def test_ple_reads_exactly_sixteen_required_rows(tmp_path):

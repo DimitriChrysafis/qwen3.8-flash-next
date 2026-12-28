@@ -11,15 +11,16 @@ from mlx_lm.models.cache import KVCache
 
 
 def _pack(layer) -> dict[str, mx.array]:
+    arrays = {str(i): array for i, array in enumerate(layer.cache)}
     if isinstance(layer, KVCache):
-        arrays = {
-            "keys": layer.keys[..., : layer.offset, :],
-            "values": layer.values[..., : layer.offset, :],
-            "raw": layer.indexer.raw,
-            "blocks": layer.indexer.pooled if layer.indexer.count else None,
-        }
-    else:
-        arrays = {str(i): array for i, array in enumerate(layer.cache)}
+        arrays.update(
+            {
+                "keys": layer.keys[..., : layer.offset, :],
+                "values": layer.values[..., : layer.offset, :],
+                "raw": layer.indexer.raw,
+                "blocks": layer.indexer.pooled if layer.indexer.count else None,
+            }
+        )
     return {name: array for name, array in arrays.items() if array is not None and array.size}
 
 
@@ -29,21 +30,20 @@ def _unpack(layer, arrays: dict[str, mx.array]) -> None:
         layer.offset = layer.keys.shape[2]
         layer.indexer.raw, layer.indexer.blocks = arrays.get("raw"), arrays.get("blocks")
         layer.indexer.count = arrays["blocks"].shape[1] if "blocks" in arrays else 0
-    else:
-        layer.cache = [arrays.get(str(i)) for i in range(len(layer.cache))]
+    layer.cache = [arrays.get(str(i)) for i in range(len(layer.cache))]
 
 
 def _mark(layer):
+    saved = list(layer.cache)
     if isinstance(layer, KVCache):
-        return layer.offset, layer.indexer.raw, layer.indexer.count
-    return list(layer.cache)
+        return saved, layer.offset, layer.indexer.raw, layer.indexer.count
+    return saved
 
 
 def _rewind(layer, mark) -> None:
     if isinstance(layer, KVCache):
-        layer.offset, layer.indexer.raw, layer.indexer.count = mark
-    else:
-        layer.cache = list(mark)
+        mark, layer.offset, layer.indexer.raw, layer.indexer.count = mark
+    layer.cache = list(mark)
 
 
 def _fingerprint(model) -> str:

@@ -12,6 +12,8 @@ def test_model_args_derives_attention_layout() -> None:
     "config",
     [
         {"ple_layer_ids": []},
+        {"ngram_size": 1},
+        {"ngram_vocab_size_base": 1},
         {"layer_types": ["unknown"]},
         {"partial_rotary_factor": 0},
     ],

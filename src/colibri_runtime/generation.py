@@ -88,12 +88,12 @@ def _sample(logits: mx.array, temperature: float, top_p: float) -> mx.array:
         raise ValueError("top_p must be in the interval (0, 1]")
     if temperature <= 0:
         return mx.argmax(logits, axis=-1)
-    logits = logits / temperature
+    logits = logits.astype(mx.float32) / temperature
     if top_p < 1.0:
-        order = mx.argsort(logits, axis=-1)[:, ::-1]
+        order = mx.argsort(-logits, axis=-1)
         sorted_logits = mx.take_along_axis(logits, order, axis=-1)
         probs = mx.softmax(sorted_logits, axis=-1)
-        remove = mx.cumsum(probs, axis=-1) - probs > top_p
+        remove = mx.cumsum(probs, axis=-1, inclusive=False) >= top_p
         sorted_logits = mx.where(remove, -mx.inf, sorted_logits)
         choice = mx.random.categorical(sorted_logits)
         return mx.take_along_axis(order, choice[:, None], axis=-1)[:, 0]
@@ -147,7 +147,7 @@ def generate_tokens(
     guess: list[int] = []
     mark = None
     while len(generated) < max_tokens:
-        picks = _sample(logits[0].astype(mx.float32), temperature, top_p).tolist()
+        picks = _sample(logits[0], temperature, top_p).tolist()
         if first_at is None:
             first_at = time.perf_counter()
         new: list[int] = []
