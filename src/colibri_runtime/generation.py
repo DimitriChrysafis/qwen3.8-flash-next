@@ -41,7 +41,7 @@ class MemorySampler:
             raise ValueError("interval must be positive")
         self.interval = interval
         self.process = psutil.Process()
-        self.samples: list[int] = []
+        self._total = self._peak = self._count = 0
         self._samples_lock = threading.Lock()
         self._stop = threading.Event()
         self._closed = False
@@ -51,22 +51,27 @@ class MemorySampler:
     def _run(self) -> None:
         while not self._stop.wait(self.interval):
             with self._samples_lock:
-                self.samples.append(self.process.memory_info().rss)
+                rss = self.process.memory_info().rss
+                self._total += rss
+                self._peak = max(self._peak, rss)
+                self._count += 1
 
     def reset(self) -> None:
-        sample = self.process.memory_info().rss
         with self._samples_lock:
-            self.samples[:] = [sample]
+            self._total = self._peak = self.process.memory_info().rss
+            self._count = 1
 
     def snapshot(self) -> dict[str, int]:
         with self._samples_lock:
-            samples = tuple(self.samples)
-        samples = samples or (self.process.memory_info().rss,)
-        return {
-            "average_rss_bytes": int(sum(samples) / len(samples)),
-            "peak_rss_bytes": max(samples),
-            "rss_samples": len(samples),
-        }
+            if self._count:
+                average, peak = self._total // self._count, self._peak
+            else:
+                average = peak = self.process.memory_info().rss
+            return {
+                "average_rss_bytes": average,
+                "peak_rss_bytes": peak,
+                "rss_samples": self._count or 1,
+            }
 
     def close(self) -> None:
         if self._closed:
@@ -194,10 +199,8 @@ def metrics(
     generation = timing["done"] - timing["first_token"]
     decode_tokens = max(0, generated_tokens - 1)
     process = psutil.Process()
-    memory = memory or {
-        "average_rss_bytes": process.memory_info().rss,
-        "peak_rss_bytes": process.memory_info().rss,
-    }
+    rss = process.memory_info().rss
+    memory = memory or {"average_rss_bytes": rss, "peak_rss_bytes": rss}
     result = GenerationMetrics(
         prompt_tokens=prompt_tokens,
         reused_tokens=reused,
@@ -211,7 +214,7 @@ def metrics(
         ttft_seconds=timing["first_token"] - timing["started"],
         prompt_tokens_per_second=(prompt_tokens - reused) / prefill if prefill else 0.0,
         generation_tokens_per_second=decode_tokens / generation if generation else 0.0,
-        rss_bytes=process.memory_info().rss,
+        rss_bytes=rss,
         average_rss_bytes=memory["average_rss_bytes"],
         peak_rss_bytes=memory["peak_rss_bytes"],
         peak_mlx_bytes=mx.get_peak_memory(),

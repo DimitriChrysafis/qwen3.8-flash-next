@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import platform
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from colibri_runtime.cli import _nonnegative_int, _positive_int, add_runtime_options
 
 MODEL = Path.home() / "qwen3.8next/models/pipenetwork-Qwen3.8-Flash-Next-MLX-4bit"
 BASE = (
@@ -20,27 +21,6 @@ PROMPTS = {
     "medium": BASE * 4,
     "long": BASE * 12,
 }
-
-
-def _nonnegative_int(value: str) -> int:
-    parsed = int(value)
-    if parsed < 0:
-        raise argparse.ArgumentTypeError("value must be nonnegative")
-    return parsed
-
-
-def _positive_int(value: str) -> int:
-    parsed = int(value)
-    if parsed < 1:
-        raise argparse.ArgumentTypeError("value must be positive")
-    return parsed
-
-
-def _positive_float(value: str) -> float:
-    parsed = float(value)
-    if not math.isfinite(parsed) or parsed <= 0:
-        raise argparse.ArgumentTypeError("value must be a finite positive number")
-    return parsed
 
 
 def _sysctl(name: str) -> str:
@@ -78,6 +58,8 @@ def run_case(args: argparse.Namespace, name: str, prompt: str) -> dict[str, obje
         str(args.mlx_cache_gib),
         "--mlx-memory-gib",
         str(args.mlx_memory_gib),
+        "--cache-policy",
+        args.cache_policy,
         "--io-workers",
         str(args.io_workers),
         "--expert-prefetch",
@@ -116,14 +98,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=Path("artifacts/benchmark_results.json"))
     parser.add_argument("--max-tokens", type=_nonnegative_int, default=4)
     parser.add_argument("--runs", type=_positive_int, default=2)
-    parser.add_argument("--expert-budget-gib", type=_positive_float, default=8.0)
-    parser.add_argument("--ple-budget-gib", type=_positive_float, default=1.0)
-    parser.add_argument("--mlx-cache-gib", type=_positive_float, default=1.0)
-    parser.add_argument("--mlx-memory-gib", type=_positive_float, default=28.0)
-    parser.add_argument("--io-workers", type=_positive_int, default=12)
-    parser.add_argument("--direct-io", action="store_true")
-    parser.add_argument("--expert-prefetch", type=_nonnegative_int, default=6)
-    parser.add_argument("--ple-prefetch", type=_nonnegative_int, default=8)
+    add_runtime_options(parser)
     args = parser.parse_args()
     result = {
         "system": system_snapshot(),

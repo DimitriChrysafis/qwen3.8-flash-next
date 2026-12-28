@@ -64,10 +64,10 @@ def _counters(model: Any) -> dict[str, dict]:
 
 def _delta(after: dict[str, dict], before: dict[str, dict]) -> dict[str, dict]:
     out: dict[str, dict] = {}
-    for group in after:
+    for group in before:
         out[group] = {
-            key: value - before[group].get(key, 0)
-            for key, value in after[group].items()
+            key: after[group][key] - value
+            for key, value in before[group].items()
             if isinstance(value, (int, float))
             and not isinstance(value, bool)
             and key not in {"inflight", "completed_prefetch", "ready_prefetch", "prefetch_limit"}
@@ -108,9 +108,7 @@ def _resume(path: Path, model: Any, ids: list[int], longer: list[int]) -> tuple[
     return state, reused
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="colibri-qwen")
-    parser.add_argument("--model", required=True)
+def add_runtime_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--expert-budget-gib", type=_positive_float, default=8.0)
     parser.add_argument("--ple-budget-gib", type=_positive_float, default=1.0)
     parser.add_argument("--mlx-cache-gib", type=_positive_float, default=1.0)
@@ -119,11 +117,18 @@ def _parser() -> argparse.ArgumentParser:
         "--cache-policy", choices=["lru", "lfu", "adaptive", "decay"], default="decay"
     )
     parser.add_argument("--io-workers", type=_positive_int, default=12)
-    parser.add_argument("--direct-io", action="store_true")
+    parser.add_argument("--direct-io", action="store_true", help="bypass the macOS file cache")
     parser.add_argument("--expert-prefetch", type=_nonnegative_int, default=6)
     parser.add_argument("--ple-prefetch", type=_nonnegative_int, default=8)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="colibri-qwen")
+    parser.add_argument("--model", required=True)
+    add_runtime_options(parser)
     sub = parser.add_subparsers(dest="command", required=True)
     gen = sub.add_parser("generate")
+    gen.set_defaults(runs=1)
     gen.add_argument("--prompt", required=True)
     gen.add_argument("--max-tokens", type=_nonnegative_int, default=64)
     gen.add_argument("--temperature", type=_nonnegative_float, default=0.0)
@@ -142,9 +147,14 @@ def _parser() -> argparse.ArgumentParser:
         help="save the prompt's state here, or continue from it if the prompt starts the same",
     )
     bench = sub.add_parser("benchmark")
+    bench.set_defaults(
+        chat=False, prompt_state=None, temperature=0.0, top_p=1.0, seed=0, draft_tokens=0
+    )
     bench.add_argument("--prompt", required=True)
     bench.add_argument("--max-tokens", type=_nonnegative_int, default=32)
-    bench.add_argument("--runs", type=_positive_int, default=1)
+    bench.add_argument(
+        "--runs", type=_positive_int, default=1, help="repeat with the same model and expert cache"
+    )
     return parser
 
 
@@ -169,17 +179,24 @@ def main(argv: list[str] | None = None) -> int:
         )
         loaded = time.perf_counter() - t0
         load_memory = sampler.snapshot()
-        chat = args.command == "generate" and args.chat
-        ids = _encode(tokenizer, args.prompt, chat)
-        eos = model.args.text.eos_token_id
-        if args.command == "generate":
+        load_memory["peak_mlx_bytes"] = mx.get_peak_memory()
+        ids = _encode(tokenizer, args.prompt, args.chat)
+        decoder = tokenizer.detokenizer if args.command == "generate" else None
+
+        def stream(token: int) -> None:
+            decoder.add_token(token)
+            if segment := decoder.last_segment:
+                print(segment, end="", flush=True)
+
+        reports = []
+        for run in range(args.runs):
             sampler.reset()
-            counters_before = _counters(model)
-            decoder = tokenizer.decode
-            started = time.perf_counter()
+            mx.reset_peak_memory()
+            before = _counters(model)
             state, reused = None, 0
+            started = time.perf_counter()
             if args.prompt_state is not None:
-                longer = _encode(tokenizer, f"{args.prompt}\n\nx", chat)
+                longer = _encode(tokenizer, f"{args.prompt}\n\nx", args.chat)
                 state, reused = _resume(args.prompt_state, model, ids, longer)
             generated, timing = generate_tokens(
                 model,
@@ -187,37 +204,29 @@ def main(argv: list[str] | None = None) -> int:
                 args.max_tokens,
                 args.temperature,
                 args.top_p,
-                eos,
-                args.seed,
-                on_token=lambda token: print(decoder([token]), end="", flush=True),
+                model.args.text.eos_token_id,
+                args.seed + run,
+                on_token=stream if decoder is not None else None,
                 state=state,
                 draft_tokens=args.draft_tokens,
             )
-            timing.update(started=started, reused=reused)
-            print()
-            report = metrics(model, len(ids), len(generated), timing, loaded, sampler.snapshot())
-            report["run_counters"] = _delta(_counters(model), counters_before)
-            report["load_memory"] = load_memory
-            print(json.dumps(report, indent=2))
-        else:
-            reports = []
-            for run in range(args.runs):
-                sampler.reset()
-                counters_before = _counters(model)
-                generated, timing = generate_tokens(model, ids, args.max_tokens, 0.0, 1.0, eos, run)
-                report = metrics(
-                    model,
-                    len(ids),
-                    len(generated),
-                    timing,
-                    loaded if run == 0 else 0.0,
-                    sampler.snapshot(),
-                )
-                report["run_counters"] = _delta(_counters(model), counters_before)
-                if run == 0:
-                    report["load_memory"] = load_memory
-                reports.append(report)
-            print(json.dumps(reports if args.runs > 1 else reports[0], indent=2))
+            if decoder is not None:
+                timing.update(started=started, reused=reused)
+                decoder.finalize()
+                print(decoder.last_segment)
+            report = metrics(
+                model,
+                len(ids),
+                len(generated),
+                timing,
+                loaded if run == 0 else 0.0,
+                sampler.snapshot(),
+            )
+            report["run_counters"] = _delta(report, before)
+            if run == 0:
+                report["load_memory"] = load_memory
+            reports.append(report)
+        print(json.dumps(reports if args.runs > 1 else reports[0], indent=2))
         return 0
     finally:
         sampler.close()
