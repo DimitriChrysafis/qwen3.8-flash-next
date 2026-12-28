@@ -187,6 +187,7 @@ static void print_stats(qmodel *m, double load_seconds, double prefill_seconds,
            gen_seconds > 0 ? decode_tokens / gen_seconds : 0.0);
     printf("  \"expert_loads\": %llu,\n", (unsigned long long)st->expert_loads);
     printf("  \"ple_loads\": %llu,\n", (unsigned long long)st->ple_loads);
+    printf("  \"startup_bytes\": %llu,\n", (unsigned long long)st->startup_bytes);
     printf("  \"expert_bytes\": %llu,\n", (unsigned long long)st->expert_bytes);
     printf("  \"ple_bytes\": %llu,\n", (unsigned long long)st->ple_bytes);
     printf("  \"expert_wait_seconds\": %.3f,\n", st->expert_wait_seconds);

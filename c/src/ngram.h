@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #define NGRAM_MAX_HEADS 16
+#define NGRAM_MAX_SIZE 8
 
 // n-gram embedding table geometry. sizes/offsets/multipliers are stored in
 // the model file but can be recomputed for validation.
@@ -17,7 +18,7 @@ typedef struct {
     int64_t sizes[NGRAM_MAX_HEADS];
     int64_t offsets[NGRAM_MAX_HEADS];
     int64_t total_rows;
-    int64_t multipliers[8]; // ngram_size entries
+    int64_t multipliers[NGRAM_MAX_SIZE]; // ngram_size entries
 } ngram_geo;
 
 // recompute sizes/offsets/multipliers from config (for validation and
@@ -25,9 +26,9 @@ typedef struct {
 void ngram_geo_compute(ngram_geo *g, int64_t ngram_vocab_size_base,
                        int64_t seed, int ple_layer_index);
 
-// compute the gid for each head for a sequence of tokens. history has length
-// n (last ngram_size - 1 tokens followed by the current tokens). out has
-// ngram_heads entries per position.
+void ngram_reset(const ngram_geo *g, int64_t *history);
+void ngram_update(const ngram_geo *g, int64_t *history, const int64_t *tokens,
+                  size_t n, int64_t *out);
 void ngram_indices(const ngram_geo *g, const int64_t *tokens, size_t n,
                    int64_t *out);
 

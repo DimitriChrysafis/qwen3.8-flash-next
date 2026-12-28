@@ -3,6 +3,7 @@
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -24,7 +25,6 @@
 typedef struct {
     int hidden_size, num_layers, num_attn_heads, num_kv_heads, head_dim;
     int64_t vocab_size;
-    int full_attention_interval;
     int num_experts, num_experts_per_tok, moe_intermediate_size;
     int shared_expert_intermediate_size;
     int linear_num_key_heads, linear_num_value_heads;
@@ -33,15 +33,11 @@ typedef struct {
     int indexer_n_heads, indexer_kv_heads, indexer_head_dim, indexer_budget;
     int indexer_compress_ratio;
     int ngram_size, heads_per_ngram;
-    int64_t ngram_vocab_size_base;
     int split_ngram_parts, ple_embed_dim, ple_conv_kernel_size;
     int64_t eos_token_id;
-    float partial_rotary_factor, rope_theta, rms_norm_eps;
+    float partial_rotary_factor, rope_theta;
     int layer_types[QMODEL_MAX_LAYERS];
-    int n_layers;
     int ple_layer; // 0-based
-    int group_size, bits, ple_group_size;
-    int64_t seed;
 } qcfg;
 
 static int load_cfg(qcfg *c, const char *dir, err_t *err) {
@@ -80,7 +76,6 @@ static int load_cfg(qcfg *c, const char *dir, err_t *err) {
     c->num_kv_heads = (int)json_num_i64(json_obj_get(text, "num_key_value_heads"));
     c->head_dim = (int)json_num_i64(json_obj_get(text, "head_dim"));
     c->vocab_size = json_num_i64(json_obj_get(text, "vocab_size"));
-    c->full_attention_interval = (int)json_num_i64(json_obj_get(text, "full_attention_interval"));
     c->num_experts = (int)json_num_i64(json_obj_get(text, "num_experts"));
     c->num_experts_per_tok = (int)json_num_i64(json_obj_get(text, "num_experts_per_tok"));
     c->moe_intermediate_size = (int)json_num_i64(json_obj_get(text, "moe_intermediate_size"));
@@ -100,13 +95,11 @@ static int load_cfg(qcfg *c, const char *dir, err_t *err) {
     c->indexer_compress_ratio = (int)json_num_i64(json_obj_get(text, "indexer_compress_ratio"));
     c->ngram_size = (int)json_num_i64(json_obj_get(text, "ngram_size"));
     c->heads_per_ngram = (int)json_num_i64(json_obj_get(text, "heads_per_ngram"));
-    c->ngram_vocab_size_base = json_num_i64(json_obj_get(text, "ngram_vocab_size_base"));
     c->split_ngram_parts = (int)json_num_i64(json_obj_get(text, "split_ngram_parts"));
     c->ple_embed_dim = (int)json_num_i64(json_obj_get(text, "ple_embed_dim"));
     c->ple_conv_kernel_size = (int)json_num_i64(json_obj_get(text, "ple_conv_kernel_size"));
     c->eos_token_id = json_num_i64(json_obj_get(text, "eos_token_id"));
     c->partial_rotary_factor = (float)json_num_f64(json_obj_get(text, "partial_rotary_factor"));
-    c->seed = json_num_i64(json_obj_get(text, "seed"));
     json_value *rp = json_obj_get(text, "rope_parameters");
     c->rope_theta = rp ? (float)json_num_f64(json_obj_get(rp, "rope_theta")) : 10000000.0f;
     if (rp) {
@@ -116,46 +109,71 @@ static int load_cfg(qcfg *c, const char *dir, err_t *err) {
     if (c->partial_rotary_factor <= 0.0f || c->partial_rotary_factor > 1.0f) {
         c->partial_rotary_factor = 1.0f;
     }
-    c->rms_norm_eps = 1e-6f;
     json_value *lt = json_obj_get(text, "layer_types");
-    if (lt && lt->type == JSON_ARR) {
-        c->n_layers = 0;
-        for (size_t i = 0; i < lt->u.arr.n && i < QMODEL_MAX_LAYERS; i++) {
+    int has_full = 0, has_linear = 0;
+    int interval = (int)json_num_i64(json_obj_get(text, "full_attention_interval"));
+    if (c->num_layers < 1 || c->num_layers > QMODEL_MAX_LAYERS ||
+        (lt && (lt->type != JSON_ARR || lt->u.arr.n != (size_t)c->num_layers)) ||
+        (!lt && interval < 1)) {
+        err_set(err, "config.json: invalid attention layer layout");
+        json_free(root);
+        return -1;
+    }
+    for (int i = 0; i < c->num_layers; i++) {
+        if (!lt) {
+            c->layer_types[i] = (i + 1) % interval == 0;
+        } else {
             json_value *v = lt->u.arr.items[i];
-            if (v->type == JSON_STR && strcmp(v->u.str.s, "full_attention") == 0)
-                c->layer_types[c->n_layers++] = 1;
-            else
-                c->layer_types[c->n_layers++] = 0;
+            if (v->type != JSON_STR || (strcmp(v->u.str.s, "full_attention") &&
+                                        strcmp(v->u.str.s, "linear_attention"))) {
+                err_set(err, "config.json: invalid attention type at layer %d", i);
+                json_free(root);
+                return -1;
+            }
+            c->layer_types[i] = strcmp(v->u.str.s, "full_attention") == 0;
         }
-    } else {
-        for (int i = 0; i < c->num_layers; i++) {
-            c->layer_types[i] = ((i + 1) % c->full_attention_interval == 0) ? 1 : 0;
-        }
-        c->n_layers = c->num_layers;
+        if (c->layer_types[i]) has_full = 1;
+        else has_linear = 1;
     }
-    json_value *ple_ids = json_obj_get(text, "ple_layer_ids");
-    if (ple_ids && ple_ids->type == JSON_ARR && ple_ids->u.arr.n > 0) {
-        c->ple_layer = (int)json_num_i64(ple_ids->u.arr.items[0]) - 1;
-    } else {
-        c->ple_layer = 0;
+    json_value *ids = json_obj_get(text, "ple_layer_ids");
+    if (ids && (ids->type != JSON_ARR || ids->u.arr.n != 1)) {
+        err_set(err, "config.json: the C runtime requires one PLE layer");
+        json_free(root);
+        return -1;
     }
+    c->ple_layer = ids ? (int)json_num_i64(ids->u.arr.items[0]) - 1 : 0;
     json_value *quant = json_obj_get(root, "quantization");
-    c->group_size = quant ? (int)json_num_i64(json_obj_get(quant, "group_size")) : 64;
-    c->bits = quant ? (int)json_num_i64(json_obj_get(quant, "bits")) : 4;
-    c->ple_group_size = c->group_size;
-    if (quant) {
-        char pname[512];
-        snprintf(pname, sizeof(pname),
-                 "model.layers.%d.ple.ple_embedding.ngram_embedding.shard_0", c->ple_layer);
-        json_value *pq = json_obj_get(quant, pname);
-        if (pq && pq->type == JSON_OBJ) {
-            c->ple_group_size = (int)json_num_i64(json_obj_get(pq, "group_size"));
-            if (c->ple_group_size <= 0) c->ple_group_size = 32;
-        }
-    }
+    json_value *bits = json_obj_get(quant, "bits");
+    int qbits = bits ? (int)json_num_i64(bits) : 4;
     json_free(root);
-    if (c->hidden_size < 1 || c->num_layers < 1 || c->vocab_size < 1) {
-        err_set(err, "config.json: missing required fields");
+    if (qbits != 4 || c->hidden_size < 1 || c->vocab_size < 1 || c->vocab_size > INT_MAX ||
+        c->hc_count < 1 || c->hc_lowrank < 1 || c->num_experts_per_tok < 1 ||
+        c->num_experts_per_tok > c->num_experts || c->moe_intermediate_size < 1 ||
+        c->shared_expert_intermediate_size < 1) {
+        err_set(err, "config.json: invalid dimensions or unsupported quantization");
+        return -1;
+    }
+    if (c->ngram_size < 2 || c->ngram_size > NGRAM_MAX_SIZE || c->heads_per_ngram < 1 ||
+        c->heads_per_ngram > NGRAM_MAX_HEADS / (c->ngram_size - 1) ||
+        c->ple_embed_dim < 1 || c->ple_embed_dim % ((c->ngram_size - 1) * c->heads_per_ngram) ||
+        c->split_ngram_parts < 1 || c->ple_layer < 0 || c->ple_layer >= c->num_layers ||
+        c->ple_conv_kernel_size < 1) {
+        err_set(err, "config.json: invalid PLE geometry");
+        return -1;
+    }
+    if (has_full && (c->num_kv_heads < 1 || c->num_attn_heads < 1 ||
+                     c->num_attn_heads % c->num_kv_heads || c->head_dim < 1 ||
+                     c->indexer_n_heads < 1 || c->indexer_kv_heads != 1 ||
+                     c->indexer_head_dim < 1 || c->indexer_budget < 1 ||
+                     c->indexer_compress_ratio < 1)) {
+        err_set(err, "config.json: invalid full attention dimensions");
+        return -1;
+    }
+    if (has_linear && (c->linear_num_key_heads < 1 || c->linear_num_value_heads < 1 ||
+                       c->linear_num_value_heads % c->linear_num_key_heads ||
+                       c->linear_key_head_dim < 1 || c->linear_value_head_dim < 1 ||
+                       c->linear_conv_kernel_dim < 1)) {
+        err_set(err, "config.json: invalid linear attention dimensions");
         return -1;
     }
     return 0;
@@ -165,48 +183,23 @@ static int load_cfg(qcfg *c, const char *dir, err_t *err) {
 // weights
 
 typedef struct {
-    char name[160];
-    st_tensor *t;
-    int is_q4;
-    const uint16_t *bf16;
-    const uint32_t *q;
+    st_tensor *parts[3];
+    int group_size;
+} matrix;
+
+typedef struct mweight {
+    struct mweight *next;
+    int rows, cols, group_size;
+    uint16_t *bf16;
+    uint32_t *q;
     float *scales, *biases;
-    int64_t rows, cols;
 } mweight;
 
-typedef struct {
-    mweight **items; // stable element pointers; weights are handed out as
-                     // mweight * and must not move after mw_find
-    size_t n, cap;
-} mwset;
-
-static mweight *mw_add(mwset *s, const char *name) {
-    if (s->n == s->cap) {
-        s->cap = s->cap ? s->cap * 2 : 64;
-        s->items = xrealloc(s->items, s->cap * sizeof(mweight *));
-    }
-    mweight *w = xcalloc(1, sizeof(mweight));
-    s->items[s->n++] = w;
-    snprintf(w->name, sizeof(w->name), "%s", name);
-    return w;
-}
-
-static mweight *mw_find(mwset *s, const char *name) {
-    for (size_t i = 0; i < s->n; i++) {
-        if (strcmp(s->items[i]->name, name) == 0) return s->items[i];
-    }
-    return NULL;
-}
-
-// linear layer dispatch: q4 weights use the packed gemm, bf16 use bnns
-static void linear_forward(mweight *w, int M, int N, int K, const float *A,
-                           float *C, int group_size) {
-    if (w->is_q4) {
-        K = (int)w->cols * 8; // packed q4: shape[1] counts u32 words
-        gemm_q4(M, N, K, A, w->q, w->scales, w->biases, group_size, C);
-    } else {
-        gemm_bf16(M, N, K, A, w->bf16, C);
-    }
+static void linear_forward(const mweight *w, int n, const float *x, float *out) {
+    if (w->q)
+        gemm_q4(n, w->rows, w->cols, x, w->q, w->scales, w->biases, w->group_size, out);
+    else
+        gemm_bf16(n, w->rows, w->cols, x, w->bf16, out);
 }
 
 // quantized checkpoints keep scales/biases beside the weight without the
@@ -218,107 +211,6 @@ static void side_name(char *out, size_t cap, const char *weight_name,
     snprintf(out, cap, "%.*s.%s", (int)n, weight_name, suffix);
 }
 
-// load a tensor into a mweight (q4 if scales exist, else bf16). scales and
-// biases are converted to fp32.
-static int mw_load(mwset *s, st_index *ix, const char *name, err_t *err) {
-    if (mw_find(s, name)) return 0;
-    st_tensor *t = st_find(ix, name);
-    if (!t) {
-        err_set(err, "missing tensor %s", name);
-        return -1;
-    }
-    if (t->ndim < 2) {
-        err_set(err, "unexpected shape for %s", name);
-        return -1;
-    }
-    mweight *w = mw_add(s, name);
-    w->t = t;
-    w->rows = t->shape[0];
-    w->cols = t->shape[1];
-    char sn[512], bn[512];
-    side_name(sn, sizeof(sn), name, "scales");
-    side_name(bn, sizeof(bn), name, "biases");
-    st_tensor *st_scales = st_find(ix, sn);
-    st_tensor *st_biases = st_find(ix, bn);
-    if (st_scales) {
-        w->is_q4 = 1;
-        if (t->dtype != ST_U32) {
-            err_set(err, "quantized tensor %s must be U32", name);
-            return -1;
-        }
-        size_t nq = (size_t)t->nbytes / 4;
-        w->q = xmalloc(t->nbytes);
-        if (st_read_tensor(ix, t, (void *)w->q, err) != 0) return -1;
-        size_t ngroups = (size_t)st_scales->nbytes / 2;
-        w->scales = xmalloc(ngroups * sizeof(float));
-        w->biases = xmalloc(ngroups * sizeof(float));
-        uint16_t *raws = xmalloc(st_scales->nbytes);
-        uint16_t *rawb = xmalloc(st_biases ? st_biases->nbytes : 1);
-        if (st_read_tensor(ix, st_scales, raws, err) != 0) return -1;
-        if (st_biases) {
-            if (st_read_tensor(ix, st_biases, rawb, err) != 0) return -1;
-        } else {
-            for (size_t i = 0; i < ngroups; i++) rawb[i] = 0;
-        }
-        for (size_t i = 0; i < ngroups; i++) {
-            w->scales[i] = bf16_to_f32(raws[i]);
-            w->biases[i] = bf16_to_f32(rawb[i]);
-        }
-        free(raws);
-        free(rawb);
-        (void)nq;
-    } else {
-        w->is_q4 = 0;
-        if (t->dtype != ST_BF16) {
-            err_set(err, "dense tensor %s must be BF16 (got dtype %d)", name, t->dtype);
-            return -1;
-        }
-        w->bf16 = xmalloc(t->nbytes);
-        if (st_read_tensor(ix, t, (void *)w->bf16, err) != 0) return -1;
-    }
-    return 0;
-}
-
-// load a small bf16 tensor as fp32 vector
-static int mw_load_f32(const float **out, size_t *n, st_index *ix, const char *name,
-                       err_t *err) {
-    st_tensor *t = st_find(ix, name);
-    if (!t) {
-        err_set(err, "missing tensor %s", name);
-        return -1;
-    }
-    size_t cnt = (size_t)(t->nbytes / 2);
-    uint16_t *raw = xmalloc(t->nbytes);
-    if (st_read_tensor(ix, t, raw, err) != 0) {
-        free(raw);
-        return -1;
-    }
-    float *outv = xmalloc(cnt * sizeof(float));
-    for (size_t i = 0; i < cnt; i++) outv[i] = bf16_to_f32(raw[i]);
-    free(raw);
-    *out = outv;
-    *n = cnt;
-    return 0;
-}
-
-static int mw_load_i64(int64_t **out, size_t *n, st_index *ix, const char *name,
-                       err_t *err) {
-    st_tensor *t = st_find(ix, name);
-    if (!t) {
-        err_set(err, "missing tensor %s", name);
-        return -1;
-    }
-    size_t cnt = (size_t)(t->nbytes / 8);
-    int64_t *outv = xmalloc(cnt * sizeof(int64_t));
-    if (st_read_tensor(ix, t, outv, err) != 0) {
-        free(outv);
-        return -1;
-    }
-    *out = outv;
-    *n = cnt;
-    return 0;
-}
-
 // ---------------------------------------------------------------------------
 // model
 
@@ -326,37 +218,33 @@ static int mw_load_i64(int64_t **out, size_t *n, st_index *ix, const char *name,
 typedef struct {
     st_tensor *parts[9];
     size_t offset[10];
-    int bf16;
+    int bf16[3], group_size[3];
 } expert_layout;
 
 typedef struct {
-    mweight *w;
-    int is_full;
-    int is_ple;
     // attention
     mweight *q_proj, *k_proj, *v_proj, *o_proj;
-    const float *q_norm, *k_norm;
+    float *q_norm, *k_norm;
     mweight *idx_qk;
-    const float *idx_q_norm, *idx_k_norm;
+    float *idx_q_norm, *idx_k_norm;
     // linear attention
-    mweight *in_qkv, *in_z, *in_a, *in_b, *out_proj, *conv1d;
-    const float *lin_norm;
-    const float *a_log, *dt_bias;
+    mweight *in_qkv, *in_z, *in_a, *in_b, *out_proj;
+    uint16_t *conv1d, *ple_conv1d;
+    float *lin_norm;
+    float *a_log, *dt_bias;
     // moe
     mweight *gate, *sh_g, *sh_u, *sh_d, *sh_gate;
     // hyper connections
-    const float *ah_norm, *mh_norm;
+    float *ah_norm, *mh_norm;
     mweight *ah_down, *ah_up, *ah_inject, *mh_down, *mh_up, *mh_inject;
     // ple
-    mweight *ple_key, *ple_val, *ple_conv1d;
-    const float *ple_norm_key, *ple_norm_query, *ple_norm_conv;
+    mweight *ple_key, *ple_val;
+    float *ple_norm_key, *ple_norm_query, *ple_norm_conv;
     // caches
     float *k_cache, *v_cache, *idx_keys, *idx_blocks;
     int kv_len, kv_cap;
     float *conv_state, *rec_state, *ple_state;
     expert_layout experts;
-    int64_t prev_ctx[2];
-    int has_prev;
 } qlayer;
 
 // an expert being read, nine parts into one block
@@ -379,12 +267,12 @@ static int expert_read_wait(expert_read *r) {
 struct qmodel {
     qcfg cfg;
     st_index ix;
-    mwset mw;
-    mweight *embed, *lm_head;
-    const float *mix_norm;
+    matrix embed, *shards;
+    mweight *weights, *lm_head;
+    float *mix_norm;
     mweight *mix_down, *mix_up;
-    int64_t *ng_mult, *ng_offsets, *ng_sizes;
-    size_t ng_nheads;
+    ngram_geo ng;
+    int64_t history[NGRAM_MAX_SIZE - 1];
     qlayer layers[QMODEL_MAX_LAYERS];
     int n_layers;
     cache_t expert_cache, ple_cache;
@@ -396,13 +284,26 @@ struct qmodel {
     float *guess_bias; // [layers, experts] mean error of past predictions
     int64_t *guess_seen;
     int guess_layer;
-    uint64_t expert_budget, ple_budget;
     int64_t ple_rows_per_shard;
     qstats stats;
     tokenizer *tok;
 };
 
 static void qlayer_free(qlayer *l) {
+    free(l->conv1d);
+    free(l->ple_conv1d);
+    free(l->q_norm);
+    free(l->k_norm);
+    free(l->idx_q_norm);
+    free(l->idx_k_norm);
+    free(l->lin_norm);
+    free(l->a_log);
+    free(l->dt_bias);
+    free(l->ah_norm);
+    free(l->mh_norm);
+    free(l->ple_norm_key);
+    free(l->ple_norm_query);
+    free(l->ple_norm_conv);
     free(l->k_cache);
     free(l->v_cache);
     free(l->idx_keys);
@@ -416,17 +317,17 @@ static void qlayer_free(qlayer *l) {
 void model_free(qmodel *m) {
     if (!m) return;
     for (int i = 0; i < m->n_layers; i++) qlayer_free(&m->layers[i]);
-    free(m->ng_mult);
-    free(m->ng_offsets);
-    free(m->ng_sizes);
-    for (size_t i = 0; i < m->mw.n; i++) {
-        free((void *)m->mw.items[i]->bf16);
-        free((void *)m->mw.items[i]->q);
-        free(m->mw.items[i]->scales);
-        free(m->mw.items[i]->biases);
-        free(m->mw.items[i]);
+    free(m->mix_norm);
+    free(m->shards);
+    while (m->weights) {
+        mweight *w = m->weights;
+        m->weights = w->next;
+        free(w->bf16);
+        free(w->q);
+        free(w->scales);
+        free(w->biases);
+        free(w);
     }
-    free(m->mw.items);
     for (int i = 0; i < m->n_reads; i++) {
         expert_read_wait(m->reads[i]);
         free(m->reads[i]->block);
@@ -444,12 +345,10 @@ void model_free(qmodel *m) {
 }
 
 void model_reset_caches(qmodel *m) {
+    ngram_reset(&m->ng, m->history);
     for (int i = 0; i < m->n_layers; i++) {
         qlayer *l = &m->layers[i];
         l->kv_len = 0;
-        l->has_prev = 0;
-        l->prev_ctx[0] = m->cfg.eos_token_id;
-        l->prev_ctx[1] = m->cfg.eos_token_id;
         if (l->conv_state) memset(l->conv_state, 0, (size_t)(m->cfg.linear_conv_kernel_dim - 1) * (2 * m->cfg.linear_num_key_heads * m->cfg.linear_key_head_dim + m->cfg.linear_num_value_heads * m->cfg.linear_value_head_dim) * sizeof(float));
         if (l->rec_state) memset(l->rec_state, 0, (size_t)m->cfg.linear_num_value_heads * m->cfg.linear_value_head_dim * m->cfg.linear_key_head_dim * sizeof(float));
         if (l->ple_state) memset(l->ple_state, 0, (size_t)((m->cfg.ple_conv_kernel_size - 1) * m->cfg.ngram_size) * (m->cfg.hc_count * m->cfg.hidden_size) * sizeof(float));
@@ -469,118 +368,163 @@ void model_set_tokenizer(qmodel *m, tokenizer *tok) { m->tok = tok; }
 // ---------------------------------------------------------------------------
 // expert + ple stores
 
-// dequantize nrows already-read raw rows of a q4 tensor into fp32
-// (nrows x cols). group_size applies to the q4 path.
-static int dequant_raw(st_tensor *t, st_tensor *st_scales, st_tensor *st_biases,
-                       const uint8_t *rawq, const uint8_t *raws,
-                       const uint8_t *rawb, size_t nrows, float *out,
-                       int group_size) {
-    // 2d tensors are [rows, cols]; 3d tensors (expert blocks) are
-    // [rows, sub, cols] and one row dequantizes to sub * cols values
-    int64_t sub = t->ndim == 3 ? t->shape[1] : 1;
-    int64_t cols = t->shape[1] * (t->ndim == 3 ? t->shape[2] : 1);
-    cols = cols * 8; // q4: stored cols = cols/8
-    size_t row_bytes_q = (size_t)(t->nbytes / (uint64_t)t->shape[0]);
-    size_t scale_size = st_scales->dtype == ST_BF16 ? 2 : 4;
-    size_t row_bytes_s = (size_t)(st_scales->nbytes / (uint64_t)st_scales->shape[0]);
-    size_t groups_per_row = row_bytes_s / scale_size / (size_t)sub;
-    size_t vals_per_sub = (size_t)(cols / sub);
-    for (size_t r = 0; r < nrows; r++) {
-        const uint32_t *qrow = (const uint32_t *)(rawq + r * row_bytes_q);
-        float scales[512], biases[512];
-        float *sp = scales, *bp = biases;
-        if (groups_per_row * (size_t)sub > 512) {
-            sp = xmalloc(groups_per_row * (size_t)sub * sizeof(float));
-            bp = xmalloc(groups_per_row * (size_t)sub * sizeof(float));
-        }
-        const uint16_t *srow = (const uint16_t *)(raws + r * row_bytes_s);
-        const uint16_t *brow = (const uint16_t *)(rawb + r * row_bytes_s);
-        if (scale_size == 2) {
-            for (size_t g = 0; g < groups_per_row * (size_t)sub; g++) {
-                sp[g] = bf16_to_f32(srow[g]);
-                bp[g] = bf16_to_f32(brow[g]);
-            }
-        } else {
-            memcpy(sp, raws + r * row_bytes_s,
-                   groups_per_row * (size_t)sub * sizeof(float));
-            memcpy(bp, rawb + r * row_bytes_s,
-                   groups_per_row * (size_t)sub * sizeof(float));
-        }
-        for (int64_t s = 0; s < sub; s++) {
-            kernel_dequant_q4_row(qrow + (size_t)s * (vals_per_sub / 8),
-                                  sp + (size_t)s * groups_per_row,
-                                  bp + (size_t)s * groups_per_row,
-                                  vals_per_sub, group_size,
-                                  out + r * (size_t)cols + (size_t)s * vals_per_sub);
-        }
-        if (sp != scales) {
-            free(sp);
-            free(bp);
-        }
+typedef struct {
+    qmodel *m;
+    int layer;
+    err_t *err;
+} loader;
+
+static st_tensor *required(loader *p, const char *suffix) {
+    char name[512];
+    if (p->layer >= 0) {
+        snprintf(name, sizeof(name), "model.layers.%d.%s", p->layer, suffix);
+        suffix = name;
     }
+    st_tensor *t = st_find(&p->m->ix, suffix);
+    if (!t) err_set(p->err, "missing tensor %s", suffix);
+    return t;
+}
+
+static int load_matrix(loader *p, const char *name, matrix *a, int64_t rows, int cols) {
+    st_tensor *w = a->parts[0] = required(p, name);
+    if (!w) return -1;
+    if (w->ndim != 2 || w->shape[0] <= 0 || (rows && w->shape[0] != rows)) goto invalid;
+    if (w->dtype == ST_BF16 && w->shape[1] == cols) return 0;
+    if (w->dtype != ST_U32 || cols % 8 || w->shape[1] != cols / 8) goto invalid;
+    char side[512];
+    side_name(side, sizeof(side), w->name, "scales");
+    st_tensor *s = a->parts[1] = st_find(&p->m->ix, side);
+    side_name(side, sizeof(side), w->name, "biases");
+    st_tensor *b = a->parts[2] = st_find(&p->m->ix, side);
+    if (!s || (s->dtype != ST_BF16 && s->dtype != ST_F32) || s->ndim != 2 ||
+        s->shape[0] != w->shape[0] || s->shape[1] < 1 || cols % s->shape[1]) goto invalid;
+    if (b && (b->dtype != s->dtype || b->ndim != 2 ||
+              b->shape[0] != s->shape[0] || b->shape[1] != s->shape[1])) goto invalid;
+    a->group_size = (int)(cols / s->shape[1]);
+    if (a->group_size % 32 == 0) return 0;
+invalid:
+    err_set(p->err, "invalid shape or dtype for %s", w->name);
+    return -1;
+}
+
+static void expand_f32(float *out, const void *src, size_t n, st_dtype type) {
+    if (type == ST_F32) {
+        memcpy(out, src, n * sizeof(float));
+    } else {
+        const uint16_t *bf = src;
+        for (size_t i = 0; i < n; i++) out[i] = bf16_to_f32(bf[i]);
+    }
+}
+
+static int read_f32(loader *p, st_tensor *t, float **out, size_t n) {
+    if (!t) return -1;
+    if ((t->dtype != ST_BF16 && t->dtype != ST_F32) ||
+        t->nbytes != n * st_dtype_size(t->dtype)) {
+        err_set(p->err, "invalid shape or dtype for %s", t->name);
+        return -1;
+    }
+    *out = xmalloc(n * sizeof(float));
+    if (t->dtype == ST_F32) return st_read_tensor(&p->m->ix, t, *out, p->err);
+    uint16_t *raw = xmalloc(t->nbytes);
+    int status = st_read_tensor(&p->m->ix, t, raw, p->err);
+    if (!status) expand_f32(*out, raw, n, ST_BF16);
+    free(raw);
+    return status;
+}
+
+static int vector(loader *p, const char *name, float **out, size_t n) {
+    return read_f32(p, required(p, name), out, n);
+}
+
+static int convolution(loader *p, const char *name, uint16_t **out, int channels, int taps) {
+    st_tensor *t = required(p, name);
+    if (!t) return -1;
+    if (t->dtype != ST_BF16 || t->shape[0] != channels || t->shape[1] != taps ||
+        !(t->ndim == 2 || (t->ndim == 3 && t->shape[2] == 1))) {
+        err_set(p->err, "expected BF16 depthwise convolution for %s", t->name);
+        return -1;
+    }
+    *out = xmalloc(t->nbytes);
+    return st_read_tensor(&p->m->ix, t, *out, p->err);
+}
+
+static int weight(loader *p, const char *name, mweight **out, int rows, int cols) {
+    matrix a = {0};
+    if (load_matrix(p, name, &a, rows, cols)) return -1;
+    st_tensor *t = a.parts[0];
+    mweight *w = *out = xcalloc(1, sizeof(*w));
+    w->next = p->m->weights;
+    p->m->weights = w;
+    w->rows = rows;
+    w->cols = cols;
+    if (!a.group_size) {
+        w->bf16 = xmalloc(t->nbytes);
+        return st_read_tensor(&p->m->ix, t, w->bf16, p->err);
+    }
+    w->group_size = a.group_size;
+    w->q = xmalloc(t->nbytes);
+    size_t n = (size_t)rows * (cols / a.group_size);
+    if (st_read_tensor(&p->m->ix, t, w->q, p->err) || read_f32(p, a.parts[1], &w->scales, n))
+        return -1;
+    if (a.parts[2]) return read_f32(p, a.parts[2], &w->biases, n);
+    w->biases = xcalloc(n, sizeof(float));
     return 0;
 }
 
-// read rows of a q4 (or plain bf16) tensor and expand into fp32
-// (nrows x cols). group_size applies to the q4 path.
-static int read_dequant_rows(qmodel *m, mweight *w, const int64_t *rows,
-                             size_t nrows, float *out, int group_size,
-                             err_t *err) {
-    if (nrows == 0) return 0;
-    st_tensor *t = w->t;
-    // 2d tensors are [rows, cols]; 3d tensors (expert blocks) are
-    // [rows, sub, cols] and one row dequantizes to sub * cols values
-    int64_t sub = t->ndim == 3 ? t->shape[1] : 1;
-    int64_t cols = t->shape[1] * (t->ndim == 3 ? t->shape[2] : 1);
-    char sn[512], bn[512];
-    side_name(sn, sizeof(sn), t->name, "scales");
-    side_name(bn, sizeof(bn), t->name, "biases");
-    st_tensor *st_scales = st_find(&m->ix, sn);
-    st_tensor *st_biases = st_find(&m->ix, bn);
-    if (!st_scales) {
-        // plain bf16 rows
-        if (t->dtype != ST_BF16) {
-            err_set(err, "tensor %s must be BF16 or quantized", t->name);
-            return -1;
-        }
-        size_t row_bytes = (size_t)(t->nbytes / (uint64_t)t->shape[0]);
-        uint8_t *raw = xmalloc(row_bytes * nrows);
-        if (st_read_rows(&m->ix, t, rows, nrows, raw, err) != 0) {
-            free(raw);
-            return -1;
-        }
-        for (size_t r = 0; r < nrows; r++) {
-            const uint16_t *rowp = (const uint16_t *)(raw + r * row_bytes);
-            float *orow = out + r * (size_t)(sub * cols);
-            for (int64_t i = 0; i < sub * cols; i++) orow[i] = bf16_to_f32(rowp[i]);
-        }
-        free(raw);
-        return 0;
+static int load_i64(loader *p, const char *name, int64_t *out, size_t n) {
+    st_tensor *t = required(p, name);
+    if (!t) return -1;
+    if (t->dtype != ST_I64 || t->nbytes != n * sizeof(*out)) {
+        err_set(p->err, "invalid shape or dtype for %s", t->name);
+        return -1;
     }
-    cols = cols * 8; // q4: stored cols = cols/8
-    size_t row_bytes_q = (size_t)(t->nbytes / (uint64_t)t->shape[0]);
-    size_t row_bytes_s = (size_t)(st_scales->nbytes / (uint64_t)st_scales->shape[0]);
-    uint8_t *rawq = xmalloc(row_bytes_q * nrows);
-    uint8_t *raws = xmalloc(row_bytes_s * nrows);
-    uint8_t *rawb = xmalloc(row_bytes_s * nrows);
-    if (st_read_rows(&m->ix, t, rows, nrows, rawq, err) != 0) goto fail;
-    if (st_read_rows(&m->ix, st_scales, rows, nrows, raws, err) != 0) goto fail;
-    if (st_biases) {
-        if (st_read_rows(&m->ix, st_biases, rows, nrows, rawb, err) != 0) goto fail;
-    } else {
-        memset(rawb, 0, row_bytes_s * nrows);
+    return st_read_tensor(&p->m->ix, t, out, p->err);
+}
+
+static size_t tensor_row_bytes(const st_tensor *t) {
+    return t ? (size_t)(t->nbytes / (uint64_t)t->shape[0]) : 0;
+}
+
+static void expand_rows(const matrix *a, uint8_t *const raw[3], size_t n, float *out) {
+    st_tensor *w = a->parts[0], *s = a->parts[1];
+    if (!s) {
+        expand_f32(out, raw[0], n * w->shape[1], ST_BF16);
+        return;
     }
-    int rc = dequant_raw(t, st_scales, st_biases, rawq, raws, rawb, nrows, out,
-                         group_size);
-    free(rawq);
-    free(raws);
-    free(rawb);
-    return rc;
-fail:
-    free(rawq);
-    free(raws);
-    free(rawb);
-    return -1;
+    size_t cols = (size_t)w->shape[1] * 8, groups = (size_t)s->shape[1];
+    size_t side = tensor_row_bytes(s);
+    float local[256];
+    float *scales = groups <= 128 ? local : xmalloc(2 * groups * sizeof(float));
+    float *biases = scales + groups;
+    if (!a->parts[2]) memset(biases, 0, groups * sizeof(float));
+    for (size_t i = 0; i < n; i++) {
+        expand_f32(scales, raw[1] + i * side, groups, s->dtype);
+        if (a->parts[2]) expand_f32(biases, raw[2] + i * side, groups, s->dtype);
+        kernel_dequant_q4_row((const uint32_t *)raw[0] + i * w->shape[1],
+                              scales, biases, cols, a->group_size, out + i * cols);
+    }
+    if (scales != local) free(scales);
+}
+
+static void row_buffers(const matrix *a, size_t n, uint8_t *raw[3]) {
+    size_t w = n * tensor_row_bytes(a->parts[0]);
+    size_t s = n * tensor_row_bytes(a->parts[1]);
+    raw[0] = xmalloc(w + s + n * tensor_row_bytes(a->parts[2]));
+    raw[1] = raw[0] + w;
+    raw[2] = raw[1] + s;
+}
+
+static int read_embeddings(qmodel *m, const int64_t *tokens, size_t n, float *out, err_t *err) {
+    uint8_t *raw[3];
+    row_buffers(&m->embed, n, raw);
+    int status = 0;
+    for (int j = 0; j < 3 && m->embed.parts[j]; j++) {
+        status = st_read_rows(&m->ix, m->embed.parts[j], tokens, n, raw[j], err);
+        if (status) break;
+    }
+    if (!status) expand_rows(&m->embed, raw, n, out);
+    free(raw[0]);
+    return status;
 }
 
 typedef struct {
@@ -599,7 +543,7 @@ typedef struct {
     float *out; // [listed tokens from first, d]
     float *work;
     size_t stride;
-    int first, d, inter, group_size;
+    int first, d, inter;
 } expert_batch;
 
 static int expert_layout_init(qmodel *m, int layer, expert_layout *e, err_t *err) {
@@ -611,13 +555,28 @@ static int expert_layout_init(qmodel *m, int layer, expert_layout *e, err_t *err
         snprintf(name, sizeof(name), "model.layers.%d.mlp.switch_mlp.%s_proj.%s", layer,
                  proj[i / 3], kind[i % 3]);
         st_tensor *t = e->parts[i] = st_find(&m->ix, name);
-        if (!t) {
-            err_set(err, "missing expert tensor %s", name);
+        if (!t || t->ndim != 3 || t->shape[0] != m->cfg.num_experts) {
+            err_set(err, "missing or invalid expert tensor %s", name);
             return -1;
         }
         e->offset[i + 1] = e->offset[i] + (size_t)(t->nbytes / (uint64_t)t->shape[0]);
     }
-    e->bf16 = e->parts[1]->dtype == ST_BF16;
+    const qcfg *c = &m->cfg;
+    for (int part = 0; part < 3; part++) {
+        st_tensor **t = e->parts + part * 3;
+        int rows = part == 2 ? c->hidden_size : c->moe_intermediate_size;
+        int cols = part == 2 ? c->moe_intermediate_size : c->hidden_size;
+        if (t[0]->dtype != ST_U32 || cols % 8 || t[0]->shape[2] != cols / 8 ||
+            t[0]->shape[1] != rows || t[1]->shape[1] != rows || t[2]->shape[1] != rows ||
+            t[1]->shape[2] < 1 || t[1]->shape[2] != t[2]->shape[2] ||
+            cols % t[1]->shape[2] || (cols / t[1]->shape[2]) % 32 ||
+            (t[1]->dtype != ST_BF16 && t[1]->dtype != ST_F32) || t[1]->dtype != t[2]->dtype) {
+            err_set(err, "invalid expert layout for %s", t[0]->name);
+            return -1;
+        }
+        e->bf16[part] = t[1]->dtype == ST_BF16;
+        e->group_size[part] = (int)(cols / t[1]->shape[2]);
+    }
     return 0;
 }
 
@@ -634,7 +593,6 @@ static expert_read *expert_read_start(qmodel *m, int layer, int64_t expert) {
     for (int j = 0; j < 9; j++)
         st_read_rows_async(&m->ix, layout->parts[j], &r->row, 1, r->block + layout->offset[j],
                            &r->jobs[j]);
-    m->ix.rows_read += 9;
     m->stats.expert_loads++;
     m->stats.expert_bytes += layout->offset[9];
     return r;
@@ -683,7 +641,7 @@ static void expert_project(const expert_batch *b, const uint8_t *block, int part
                            int rows, int cols, const float *x, float *y) {
     const size_t *offset = b->layout->offset + part * 3;
     gemm_q4_serial(n, rows, cols, x, (const uint32_t *)(block + offset[0]), block + offset[1],
-                   block + offset[2], b->layout->bf16, b->group_size, y);
+                   block + offset[2], b->layout->bf16[part], b->layout->group_size[part], y);
 }
 
 static void expert_run(void *context, size_t index) {
@@ -720,7 +678,7 @@ typedef struct {
 } ple_want;
 
 typedef struct {
-    st_tensor *parts[3]; // weight, scales, biases; the last two may be absent
+    const matrix *shard;
     int64_t row;
     uint8_t *raw[3];
     io_job jobs[3];
@@ -732,33 +690,13 @@ static int compare_want(const void *left, const void *right) {
     return (a->gid > b->gid) - (a->gid < b->gid);
 }
 
-static size_t tensor_row_bytes(const st_tensor *t) {
-    return t ? (size_t)(t->nbytes / (uint64_t)t->shape[0]) : 0;
-}
-
 static int ple_read_start(qmodel *m, ple_read *r, err_t *err) {
-    static const char *const kind[3] = {"weight", "scales", "biases"};
-    char name[256];
-    for (int j = 0; j < 3; j++) {
-        snprintf(name, sizeof(name),
-                 "model.layers.%d.ple.ple_embedding.ngram_embedding.shard_%lld.%s",
-                 m->cfg.ple_layer, (long long)(r->row / m->ple_rows_per_shard), kind[j]);
-        r->parts[j] = st_find(&m->ix, name);
-        if (j == 0 && !r->parts[0]) {
-            err_set(err, "missing PLE shard tensor %s", name);
-            return -1;
-        }
-    }
+    r->shard = &m->shards[r->row / m->ple_rows_per_shard];
     r->row %= m->ple_rows_per_shard;
-    size_t side = tensor_row_bytes(r->parts[1]);
-    r->raw[0] = xcalloc(1, tensor_row_bytes(r->parts[0]) + 2 * side);
-    r->raw[1] = r->raw[0] + tensor_row_bytes(r->parts[0]);
-    r->raw[2] = r->raw[1] + side;
-    for (int j = 0; j < 3; j++) {
-        if (r->parts[j] &&
-            st_read_rows_async(&m->ix, r->parts[j], &r->row, 1, r->raw[j], &r->jobs[j]) != 0) {
+    row_buffers(r->shard, 1, r->raw);
+    for (int j = 0; j < 3 && r->shard->parts[j]; j++) {
+        if (st_read_rows_async(&m->ix, r->shard->parts[j], &r->row, 1, r->raw[j], &r->jobs[j])) {
             err_set(err, "PLE row %lld out of range", (long long)r->row);
-            r->parts[j] = NULL;
             return -1;
         }
     }
@@ -767,8 +705,7 @@ static int ple_read_start(qmodel *m, ple_read *r, err_t *err) {
 
 static int ple_rows_load(qmodel *m, const int64_t *gids, size_t n, float *out,
                          err_t *err) {
-    int nhead = (m->cfg.ngram_size - 1) * m->cfg.heads_per_ngram;
-    size_t width = (size_t)(m->cfg.ple_embed_dim / nhead);
+    size_t width = (size_t)(m->cfg.ple_embed_dim / m->ng.ngram_heads);
     ple_want *want = xmalloc(n * sizeof(*want));
     size_t missing = 0;
     for (size_t i = 0; i < n; i++) {
@@ -793,7 +730,7 @@ static int ple_rows_load(qmodel *m, const int64_t *gids, size_t n, float *out,
         for (size_t i = 0; i < count; i++) {
             ple_read *r = &reads[i];
             for (int j = 0; j < 3; j++) {
-                int rc = r->parts[j] && r->jobs[j].out ? io_job_wait(&r->jobs[j]) : 0;
+                int rc = r->jobs[j].out ? io_job_wait(&r->jobs[j]) : 0;
                 if (rc && !status) {
                     err_set(err, "PLE row read failed: %s", strerror(rc));
                     status = -1;
@@ -801,13 +738,7 @@ static int ple_rows_load(qmodel *m, const int64_t *gids, size_t n, float *out,
             }
             if (!status) {
                 float *v = xmalloc(width * sizeof(float));
-                if (r->parts[1]) {
-                    dequant_raw(r->parts[0], r->parts[1], r->parts[2], r->raw[0], r->raw[1],
-                                r->raw[2], 1, v, m->cfg.ple_group_size);
-                } else {
-                    for (size_t k = 0; k < width; k++)
-                        v[k] = bf16_to_f32(((const uint16_t *)r->raw[0])[k]);
-                }
+                expand_rows(r->shard, r->raw, 1, v);
                 for (size_t k = r->first; k < r->last; k++)
                     memcpy(out + want[k].at * width, v, width * sizeof(float));
                 m->stats.ple_loads++;
@@ -855,11 +786,11 @@ static void gated_residual(const float *x, const float *hc_norm,
     float *w = scratch + (size_t)n * hc * d; // [n, lowrank]
     float *tmp = w + (size_t)n * lowrank;    // [n, hc*d]
     // w = silu(down(normed) / hc)
-    linear_forward(down, n, (int)down->rows, (int)down->cols, scratch, w, 64);
+    linear_forward(down, n, scratch, w);
     kernel_scale(w, 1.0f / hc, (size_t)n * lowrank, w);
     kernel_silu(w, (size_t)n * lowrank, w);
     // w = sigmoid(up(w)) -> [n, hc, d]
-    linear_forward(up, n, (int)up->rows, (int)up->cols, w, tmp, 64);
+    linear_forward(up, n, w, tmp);
     kernel_sigmoid(tmp, (size_t)n * hc * d, tmp);
     if (getenv("QWEN_DUMP_DIR")) {
         static unsigned long call = 0;
@@ -881,8 +812,7 @@ static void gated_residual(const float *x, const float *hc_norm,
     }
     if (inject_out) {
         // inject = 2 * sigmoid(block_inject(normed) / hc) -> [n, hc]
-        gemm_bf16(n, (int)inject->rows, (int)inject->cols, scratch, inject->bf16,
-                  inject_out);
+        linear_forward(inject, n, scratch, inject_out);
         kernel_scale(inject_out, 1.0f / hc, (size_t)n * hc, inject_out);
         kernel_sigmoid(inject_out, (size_t)n * hc, inject_out);
         kernel_scale(inject_out, 2.0f, (size_t)n * hc, inject_out);
@@ -1036,7 +966,6 @@ static void attn_head(void *ctx, size_t i) {
 static void attention_forward(qmodel *m, qlayer *l, const float *x, int n,
                               float *out, float *scratch) {
     qcfg *c = &m->cfg;
-    int d = c->hidden_size;
     int h = c->num_attn_heads, hd = c->head_dim, kvh = c->num_kv_heads;
     int half = (int)(hd * c->partial_rotary_factor) / 2;
     int ihd = c->indexer_head_dim, idx_out = c->indexer_n_heads * ihd;
@@ -1053,10 +982,10 @@ static void attention_forward(qmodel *m, qlayer *l, const float *x, int n,
     float *k = l->k_cache + (size_t)offset * kvh * hd;
     rope_tables(c, half, offset, 1, n, rope_cos, rope_sin);
 
-    gemm_bf16(n, idx_out + ihd, d, x, l->idx_qk->bf16, qk);
-    linear_forward(l->q_proj, n, h * hd * 2, d, x, q_gate, 64);
-    linear_forward(l->k_proj, n, kvh * hd, d, x, k, 64);
-    linear_forward(l->v_proj, n, kvh * hd, d, x, l->v_cache + (size_t)offset * kvh * hd, 64);
+    linear_forward(l->idx_qk, n, x, qk);
+    linear_forward(l->q_proj, n, x, q_gate);
+    linear_forward(l->k_proj, n, x, k);
+    linear_forward(l->v_proj, n, x, l->v_cache + (size_t)offset * kvh * hd);
     dump_values(q_gate, (size_t)n * h * hd * 2, "attn_qraw_n%d.bin", n);
 
     for (int t = 0; t < n; t++) {
@@ -1097,7 +1026,7 @@ static void attention_forward(qmodel *m, qlayer *l, const float *x, int n,
     dispatch_apply_f((size_t)n * h, DISPATCH_APPLY_AUTO, &job, attn_head);
     free(job.spans);
     free(job.span_counts);
-    linear_forward(l->o_proj, n, d, h * hd, attn_out, out, 64);
+    linear_forward(l->o_proj, n, attn_out, out);
 }
 
 typedef struct {
@@ -1130,7 +1059,6 @@ static void delta_head(void *ctx, size_t h) {
 static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
                              float *out, float *scratch) {
     qcfg *c = &m->cfg;
-    int d = c->hidden_size;
     int hk = c->linear_num_key_heads, hv = c->linear_num_value_heads;
     int dk = c->linear_key_head_dim, dv = c->linear_value_head_dim;
     int key_dim = hk * dk, value_dim = hv * dv;
@@ -1143,13 +1071,13 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
     float *a = z + (size_t)n * value_dim, *b = a + (size_t)n * hv;
 
     memcpy(conv_in, l->conv_state, history * sizeof(float));
-    linear_forward(l->in_qkv, n, conv_dim, d, x, conv_in + history, 64);
-    linear_forward(l->in_z, n, value_dim, d, x, z, 64);
-    gemm_bf16(n, hv, d, x, l->in_a->bf16, a);
-    gemm_bf16(n, hv, d, x, l->in_b->bf16, b);
+    linear_forward(l->in_qkv, n, x, conv_in + history);
+    linear_forward(l->in_z, n, x, z);
+    linear_forward(l->in_a, n, x, a);
+    linear_forward(l->in_b, n, x, b);
     memcpy(l->conv_state, conv_in + (size_t)n * conv_dim, history * sizeof(float));
     kernel_conv1d_depthwise(conv_in, (size_t)(kconv - 1) + n, conv_dim,
-                            l->conv1d->bf16, kconv, 1, kconv - 1, conv_out);
+                            l->conv1d, kconv, 1, kconv - 1, conv_out);
     kernel_silu(conv_out, (size_t)n * conv_dim, conv_out);
     dump_values(conv_out, (size_t)n * conv_dim, "deltanet_conv_n%d.bin", n);
 
@@ -1179,7 +1107,7 @@ static void deltanet_forward(qmodel *m, qlayer *l, const float *x, int n,
         }
     }
     
-    linear_forward(l->out_proj, n, d, value_dim, out_raw, out, 64);
+    linear_forward(l->out_proj, n, out_raw, out);
 }
 
 // experts are evicted by how often they were routed to, each token counting
@@ -1218,7 +1146,7 @@ static void lookahead_start(qmodel *m, int layer, const float *h, int n) {
     qcfg *c = &m->cfg;
     int n_exp = c->num_experts, d = c->hidden_size, hc_dim = c->hc_count * d;
     m->guess_layer = -1;
-    if (m->prefetch < 1 || layer >= c->n_layers) return;
+    if (m->prefetch < 1 || layer >= c->num_layers) return;
     qlayer *l = &m->layers[layer];
     int step = (n - 1) / LOOKAHEAD_ROWS + 1, rows = (n - 1) / step + 1;
     float *state = xmalloc((size_t)rows * (d + 3 * hc_dim + c->hc_lowrank) * sizeof(float));
@@ -1227,7 +1155,7 @@ static void lookahead_start(qmodel *m, int layer, const float *h, int n) {
         memcpy(state + (size_t)t * hc_dim, h + (size_t)t * step * hc_dim, (size_t)hc_dim * sizeof(float));
     gated_residual(state, l->mh_norm, l->mh_down, l->mh_up, NULL, c->hc_count, d, c->hc_lowrank,
                    rows, mixed, NULL, mixed + (size_t)rows * d);
-    gemm_bf16(rows, n_exp, d, mixed, l->gate->bf16, m->guess);
+    linear_forward(l->gate, rows, mixed, m->guess);
     free(state);
     m->guess_layer = layer;
     const float *bias = m->guess_bias + (size_t)layer * n_exp;
@@ -1312,7 +1240,7 @@ static int experts_forward(qmodel *m, int layer, const int *ids, int count, cons
     expert_batch batch = {.layout = &m->layers[layer].experts, .tasks = tasks, .tokens = tokens,
                           .x = x, .out = results, .first = first, .d = d,
                           .work = results + rows * d, .stride = stride,
-                          .inter = m->cfg.moe_intermediate_size, .group_size = m->cfg.group_size};
+                          .inter = m->cfg.moe_intermediate_size};
     dispatch_apply_f((size_t)count, DISPATCH_APPLY_AUTO, &batch, expert_run);
     double ready = started;
     for (int i = cached; i < count; i++) {
@@ -1341,7 +1269,7 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, const float *h, int
     int d = c->hidden_size;
     int topk = c->num_experts_per_tok;
     int n_exp = c->num_experts;
-    int moe_inter = c->moe_intermediate_size;
+    int shared = c->shared_expert_intermediate_size;
     // per-call buffers come from the layer scratch (free after the gated
     // residual that ran just before us)
     int *unique = (int *)scratch;
@@ -1351,9 +1279,9 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, const float *h, int
     float *logits = weights + (size_t)n * topk;
     float *share = logits + (size_t)n * n_exp; // weight of each listed token
     float *sh = share + (size_t)n * topk;
-    float *sh_out = sh + (size_t)n * moe_inter;
+    float *sh_out = sh + (size_t)n * shared;
     int layer = (int)(l - m->layers);
-    gemm_bf16(n, n_exp, d, x, l->gate->bf16, logits);
+    linear_forward(l->gate, n, x, logits);
     for (int t = 0; t < n; t++) {
         kernel_topk_indices(logits + (size_t)t * n_exp, (size_t)n_exp, (size_t)topk,
                             idx + (size_t)t * topk);
@@ -1404,12 +1332,12 @@ static int moe_forward(qmodel *m, qlayer *l, const float *x, const float *h, int
     // shared expert
     {
         float *gatev = sh_out + (size_t)n * d;
-        linear_forward(l->sh_g, n, moe_inter, d, x, sh, 64);
-        linear_forward(l->sh_u, n, moe_inter, d, x, sh_out, 64);
-        kernel_silu(sh, (size_t)n * moe_inter, sh);
-        kernel_mul(sh, sh_out, (size_t)n * moe_inter, sh);
-        linear_forward(l->sh_d, n, d, moe_inter, sh, sh_out, 64);
-        gemm_bf16(n, 1, d, x, l->sh_gate->bf16, gatev);
+        linear_forward(l->sh_g, n, x, sh);
+        linear_forward(l->sh_u, n, x, sh_out);
+        kernel_silu(sh, (size_t)n * shared, sh);
+        kernel_mul(sh, sh_out, (size_t)n * shared, sh);
+        linear_forward(l->sh_d, n, sh, sh_out);
+        linear_forward(l->sh_gate, n, x, gatev);
         for (int t = 0; t < n; t++) {
             float g = 1.0f / (1.0f + expf(-gatev[t]));
             for (int j = 0; j < d; j++) {
@@ -1437,27 +1365,19 @@ static void *ple_fetch_main(void *arg) {
 }
 
 // embedding rows depend only on token ids, so read them while earlier layers run
-static int ple_fetch_start(ple_fetch *f, qmodel *m, qlayer *l, const int64_t *tokens, size_t n,
+static int ple_fetch_start(ple_fetch *f, qmodel *m, const int64_t *tokens, size_t n,
                            err_t *err) {
     qcfg *c = &m->cfg;
-    int ctx_len = c->ngram_size - 1, heads = ctx_len * c->heads_per_ngram;
-    int64_t *hist = xmalloc((ctx_len + n) * sizeof(int64_t));
-    for (int i = 0; i < ctx_len; i++) hist[i] = l->has_prev ? l->prev_ctx[i] : c->eos_token_id;
-    memcpy(hist + ctx_len, tokens, n * sizeof(int64_t));
-    memcpy(l->prev_ctx, hist + n, (size_t)ctx_len * sizeof(int64_t));
-    l->has_prev = 1;
-    ngram_geo g = {.ngram_size = c->ngram_size, .heads_per_ngram = c->heads_per_ngram,
-                   .ngram_heads = heads, .vocab_size = c->vocab_size,
-                   .eos_token_id = c->eos_token_id};
-    memcpy(g.sizes, m->ng_sizes, (size_t)heads * sizeof(int64_t));
-    memcpy(g.offsets, m->ng_offsets, (size_t)heads * sizeof(int64_t));
-    memcpy(g.multipliers, m->ng_mult, (size_t)g.ngram_size * sizeof(int64_t));
-    *f = (ple_fetch){.m = m, .count = n * heads};
-    f->gids = xmalloc((ctx_len + n) * heads * sizeof(int64_t));
-    ngram_indices(&g, hist, ctx_len + n, f->gids);
-    memmove(f->gids, f->gids + (size_t)ctx_len * heads, f->count * sizeof(int64_t));
-    free(hist);
+    *f = (ple_fetch){.m = m, .count = n * m->ng.ngram_heads};
+    f->gids = xmalloc(f->count * sizeof(int64_t));
+    ngram_update(&m->ng, m->history, tokens, n, f->gids);
     f->rows = xmalloc(n * c->ple_embed_dim * sizeof(float));
+    if (!c->ple_layer) {
+        double start = now_s();
+        f->status = ple_rows_load(m, f->gids, f->count, f->rows, err);
+        m->stats.ple_wait_seconds += now_s() - start;
+        return f->status;
+    }
     int rc = pthread_create(&f->thread, NULL, ple_fetch_main, f);
     f->running = rc == 0;
     if (rc) err_set(err, "cannot start PLE reader: %s", strerror(rc));
@@ -1470,7 +1390,7 @@ static int ple_fetch_wait(ple_fetch *f, err_t *err) {
     pthread_join(f->thread, NULL);
     f->m->stats.ple_wait_seconds += now_s() - started;
     f->running = 0;
-    if (f->status) *err = f->err;
+    if (f->status && err) *err = f->err;
     return f->status;
 }
 
@@ -1488,15 +1408,11 @@ static void ple_forward(qmodel *m, qlayer *l, float *h, const float *emb, int n,
     dump_values(emb, (size_t)n * c->ple_embed_dim, "ple_emb_n%d.bin", n);
 
     // key = norm_key(key_proj(emb)) [n, hc, d]
-    // the projectors use the global group size; only the ngram embedding
-    // shards are quantized at ple_group_size
-    linear_forward(l->ple_key, n, hc_dim, c->ple_embed_dim, emb, key,
-                   m->cfg.group_size);
+    linear_forward(l->ple_key, n, emb, key);
     kernel_rmsnorm_grouped(key, l->ple_norm_key, (size_t)n * hc_dim, (size_t)d,
                            (size_t)n, 1e-6f, key);
     // value = value_proj(emb) [n, d]
-    linear_forward(l->ple_val, n, d, c->ple_embed_dim, emb, value,
-                   m->cfg.group_size);
+    linear_forward(l->ple_val, n, emb, value);
     // query = norm_query(h) [n, hc, d]
     kernel_rmsnorm_grouped(h, l->ple_norm_query, (size_t)n * hc_dim, (size_t)d, (size_t)n, 1e-6f, query);
     
@@ -1529,7 +1445,7 @@ static void ple_forward(qmodel *m, qlayer *l, float *h, const float *emb, int n,
         memcpy(l->ple_state, conv_in + (size_t)n * hc_dim, (size_t)state_len * hc_dim * sizeof(float));
         float *conv_out = conv_in + (size_t)(state_len + n) * hc_dim;
         kernel_conv1d_depthwise(conv_in, (size_t)(state_len + n), (size_t)hc_dim,
-                                l->ple_conv1d->bf16,
+                                l->ple_conv1d,
                                 (size_t)c->ple_conv_kernel_size, (size_t)c->ngram_size,
                                 (size_t)state_len, conv_out);
         kernel_silu(conv_out, (size_t)n * hc_dim, conv_out);
@@ -1559,7 +1475,8 @@ static size_t forward_workspace(const qcfg *c, size_t n) {
     size_t history = (size_t)(c->ple_conv_kernel_size - 1) * c->ngram_size;
     size_t inter = c->moe_intermediate_size;
     size_t topk = c->num_experts_per_tok;
-    size_t shared = n * (inter + (inter > d ? inter : d + 1));
+    size_t shared_width = c->shared_expert_intermediate_size;
+    size_t shared = n * (shared_width + (shared_width > d ? shared_width : d + 1));
     size_t routed = n == 1 ? topk * (d + 2 * inter) : 0;
     size_t sizes[] = {
         n * ((2 * c->indexer_n_heads + 1) * c->indexer_head_dim +
@@ -1578,8 +1495,8 @@ static size_t forward_workspace(const qcfg *c, size_t n) {
 int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
                   size_t keep, float *logits, err_t *err) {
     qcfg *c = &m->cfg;
-    if (n < 1) {
-        err_set(err, "model_forward: empty input");
+    if (n < 1 || !keep || n > INT_MAX) {
+        err_set(err, "model_forward: invalid input length or logits count");
         return -1;
     }
     if (keep > n) keep = n;
@@ -1609,14 +1526,14 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
             goto out;
         }
     }
-    if (read_dequant_rows(m, m->embed, tokens, n, mixed, c->group_size, err) != 0) goto out;
+    if (read_embeddings(m, tokens, n, mixed, err) != 0) goto out;
     for (size_t t = 0; t < n; t++)
         for (int channel = 0; channel < hc; channel++)
             memcpy(h + (t * hc + channel) * d, mixed + t * d, (size_t)d * sizeof(float));
     dump_values(h, hidden, "embed_n%zu.bin", n);
 
-    if (ple_fetch_start(&fetch, m, &m->layers[c->ple_layer], tokens, n, err) != 0) goto out;
-    for (int i = 0; i < c->n_layers; i++) {
+    if (ple_fetch_start(&fetch, m, tokens, n, err) != 0) goto out;
+    for (int i = 0; i < c->num_layers; i++) {
         qlayer *l = &m->layers[i];
         if (i == c->ple_layer) {
             if (ple_fetch_wait(&fetch, err) != 0) goto out;
@@ -1643,7 +1560,7 @@ int model_forward(qmodel *m, const int64_t *tokens, size_t n, int decode,
                    c->hc_lowrank, (int)keep, mixed, NULL, work);
     dump_values(mixed, keep * d, "layer_final_n%zu.bin", n);
     // lm_head
-    linear_forward(m->lm_head, (int)keep, (int)c->vocab_size, d, mixed, logits, 64);
+    linear_forward(m->lm_head, (int)keep, mixed, logits);
     if (decode) m->stats.decode_calls++;
     else m->stats.prefill_calls++;
     status = 0;
@@ -1659,244 +1576,129 @@ out:
 // ---------------------------------------------------------------------------
 // load
 
+static int load_ngrams(loader *p) {
+    qmodel *m = p->m;
+    const qcfg *c = &m->cfg;
+    p->layer = c->ple_layer;
+    ngram_geo *g = &m->ng;
+    g->ngram_size = c->ngram_size;
+    g->heads_per_ngram = c->heads_per_ngram;
+    g->ngram_heads = (g->ngram_size - 1) * g->heads_per_ngram;
+    g->eos_token_id = c->eos_token_id;
+    if (load_i64(p, "ple.ple_embedding.layer_multipliers", g->multipliers, g->ngram_size) ||
+        load_i64(p, "ple.ple_embedding.ngram_heads_offsets", g->offsets, g->ngram_heads) ||
+        load_i64(p, "ple.ple_embedding.ngram_heads_vocab_sizes", g->sizes, g->ngram_heads))
+        return -1;
+    m->shards = xcalloc(c->split_ngram_parts, sizeof(*m->shards));
+    for (int i = 0; i < c->split_ngram_parts; i++) {
+        char name[128];
+        snprintf(name, sizeof(name), "ple.ple_embedding.ngram_embedding.shard_%d.weight", i);
+        if (load_matrix(p, name, &m->shards[i], m->ple_rows_per_shard,
+                        c->ple_embed_dim / g->ngram_heads)) return -1;
+        m->ple_rows_per_shard = m->shards[i].parts[0]->shape[0];
+    }
+    int64_t rows = m->ple_rows_per_shard * c->split_ngram_parts;
+    for (int h = 0; h < g->ngram_heads; h++) {
+        if (g->sizes[h] < 1 || g->offsets[h] < 0 || g->offsets[h] > rows - g->sizes[h]) {
+            err_set(p->err, "PLE head %d outside embedding table", h);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int load_layer(loader *p, int i) {
+    const qcfg *c = &p->m->cfg;
+    qlayer *l = &p->m->layers[i];
+    int d = c->hidden_size, hc = c->hc_count, hcd = hc * d, lr = c->hc_lowrank;
+    int shared = c->shared_expert_intermediate_size;
+    p->layer = i;
+    if (c->layer_types[i]) {
+        int hd = c->head_dim, q = c->num_attn_heads * hd, kv = c->num_kv_heads * hd;
+        int ihd = c->indexer_head_dim, idx = (c->indexer_n_heads + 1) * ihd;
+        if (weight(p, "self_attn.q_proj.weight", &l->q_proj, q * 2, d) ||
+            weight(p, "self_attn.k_proj.weight", &l->k_proj, kv, d) ||
+            weight(p, "self_attn.v_proj.weight", &l->v_proj, kv, d) ||
+            weight(p, "self_attn.o_proj.weight", &l->o_proj, d, q) ||
+            vector(p, "self_attn.q_norm.weight", &l->q_norm, hd) ||
+            vector(p, "self_attn.k_norm.weight", &l->k_norm, hd) ||
+            weight(p, "self_attn.indexer.index_qk_proj.weight", &l->idx_qk, idx, d) ||
+            vector(p, "self_attn.indexer.q_layernorm.weight", &l->idx_q_norm, ihd) ||
+            vector(p, "self_attn.indexer.k_layernorm.weight", &l->idx_k_norm, ihd)) return -1;
+    } else {
+        int hv = c->linear_num_value_heads, dv = c->linear_value_head_dim;
+        int v = hv * dv, conv = 2 * c->linear_num_key_heads * c->linear_key_head_dim + v;
+        if (weight(p, "linear_attn.in_proj_qkv.weight", &l->in_qkv, conv, d) ||
+            weight(p, "linear_attn.in_proj_z.weight", &l->in_z, v, d) ||
+            weight(p, "linear_attn.in_proj_a.weight", &l->in_a, hv, d) ||
+            weight(p, "linear_attn.in_proj_b.weight", &l->in_b, hv, d) ||
+            weight(p, "linear_attn.out_proj.weight", &l->out_proj, d, v) ||
+            convolution(p, "linear_attn.conv1d.weight", &l->conv1d, conv, c->linear_conv_kernel_dim) ||
+            vector(p, "linear_attn.norm.weight", &l->lin_norm, dv) ||
+            vector(p, "linear_attn.A_log", &l->a_log, hv) ||
+            vector(p, "linear_attn.dt_bias", &l->dt_bias, hv)) return -1;
+        l->conv_state = xcalloc((size_t)(c->linear_conv_kernel_dim - 1) * conv, sizeof(float));
+        l->rec_state = xcalloc((size_t)v * c->linear_key_head_dim, sizeof(float));
+    }
+    if (weight(p, "mlp.gate.weight", &l->gate, c->num_experts, d) ||
+        weight(p, "mlp.shared_expert.gate_proj.weight", &l->sh_g, shared, d) ||
+        weight(p, "mlp.shared_expert.up_proj.weight", &l->sh_u, shared, d) ||
+        weight(p, "mlp.shared_expert.down_proj.weight", &l->sh_d, d, shared) ||
+        weight(p, "mlp.shared_expert_gate.weight", &l->sh_gate, 1, d) ||
+        expert_layout_init(p->m, i, &l->experts, p->err)) return -1;
+    if (vector(p, "attn_hyper_connection.hc_norm.weight", &l->ah_norm, hcd) ||
+        weight(p, "attn_hyper_connection.input_mix_weight_down.weight", &l->ah_down, lr, hcd) ||
+        weight(p, "attn_hyper_connection.input_mix_weight_up.weight", &l->ah_up, hcd, lr) ||
+        weight(p, "attn_hyper_connection.block_inject_weight.weight", &l->ah_inject, hc, hcd) ||
+        vector(p, "mlp_hyper_connection.hc_norm.weight", &l->mh_norm, hcd) ||
+        weight(p, "mlp_hyper_connection.input_mix_weight_down.weight", &l->mh_down, lr, hcd) ||
+        weight(p, "mlp_hyper_connection.input_mix_weight_up.weight", &l->mh_up, hcd, lr) ||
+        weight(p, "mlp_hyper_connection.block_inject_weight.weight", &l->mh_inject, hc, hcd)) return -1;
+    dump_values(l->ah_norm, hcd < 128 ? hcd : 128, "w_ah_norm_%d.bin", i);
+    if (i == c->ple_layer) {
+        if (weight(p, "ple.key_proj.weight", &l->ple_key, hcd, c->ple_embed_dim) ||
+            weight(p, "ple.value_proj.weight", &l->ple_val, d, c->ple_embed_dim) ||
+            convolution(p, "ple.conv1d.weight", &l->ple_conv1d, hcd, c->ple_conv_kernel_size) ||
+            vector(p, "ple.norm_key.weight", &l->ple_norm_key, hcd) ||
+            vector(p, "ple.norm_query.weight", &l->ple_norm_query, hcd) ||
+            vector(p, "ple.norm_conv.weight", &l->ple_norm_conv, hcd)) return -1;
+        int state_len = (c->ple_conv_kernel_size - 1) * c->ngram_size;
+        l->ple_state = xcalloc((size_t)state_len * hcd, sizeof(float));
+    }
+    return 0;
+}
+
 qmodel *model_load(const char *dir, int io_workers, uint64_t expert_budget,
                    uint64_t ple_budget, err_t *err) {
     qmodel *m = xcalloc(1, sizeof(qmodel));
-    m->expert_budget = expert_budget;
-    m->ple_budget = ple_budget;
-    if (load_cfg(&m->cfg, dir, err) != 0) goto fail;
     qcfg *c = &m->cfg;
-    if (st_index_open(&m->ix, dir, io_workers, err) != 0) goto fail;
-    // ngram tensors
-    {
-        char nm[512];
-        snprintf(nm, sizeof(nm), "model.layers.%d.ple.ple_embedding.layer_multipliers", c->ple_layer);
-        if (mw_load_i64(&m->ng_mult, &m->ng_nheads, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%d.ple.ple_embedding.ngram_heads_offsets", c->ple_layer);
-        if (mw_load_i64(&m->ng_offsets, &m->ng_nheads, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%d.ple.ple_embedding.ngram_heads_vocab_sizes", c->ple_layer);
-        if (mw_load_i64(&m->ng_sizes, &m->ng_nheads, &m->ix, nm, err) != 0) goto fail;
-        int64_t total = m->ng_offsets[m->ng_nheads - 1] + m->ng_sizes[m->ng_nheads - 1];
-        (void)total;
-        // the shard shape is the authority; total/split rounds down and
-        // silently misroutes every gid after the first shard
-        {
-            char pname[512];
-            snprintf(pname, sizeof(pname),
-                     "model.layers.%d.ple.ple_embedding.ngram_embedding.shard_0.weight",
-                     c->ple_layer);
-            st_tensor *shard0 = st_find(&m->ix, pname);
-            if (!shard0 || shard0->shape[0] < 1) {
-                err_set(err, "missing PLE shard_0 tensor");
-                goto fail;
-            }
-            m->ple_rows_per_shard = shard0->shape[0];
-        }
-        if (m->ple_rows_per_shard < 1) {
-            err_set(err, "invalid PLE table geometry");
-            goto fail;
-        }
-    }
     cache_init(&m->expert_cache, expert_budget, CACHE_POLICY_SCORE, 0);
     cache_init(&m->ple_cache, ple_budget, CACHE_POLICY_LRU, 0);
-    m->expert_cache.free_value = free;
+    m->expert_cache.free_value = m->ple_cache.free_value = free;
+    if (load_cfg(c, dir, err) || st_index_open(&m->ix, dir, io_workers, err)) goto fail;
+
+    loader p = {.m = m, .layer = -1, .err = err};
+    int d = c->hidden_size, hcd = d * c->hc_count, lr = c->hc_lowrank;
+    if (load_matrix(&p, "model.embed_tokens.weight", &m->embed, c->vocab_size, d) ||
+        weight(&p, "lm_head.weight", &m->lm_head, (int)c->vocab_size, d) ||
+        vector(&p, "model.hyper_connection_mixer.hc_norm.weight", &m->mix_norm, hcd) ||
+        weight(&p, "model.hyper_connection_mixer.input_mix_weight_down.weight", &m->mix_down, lr, hcd) ||
+        weight(&p, "model.hyper_connection_mixer.input_mix_weight_up.weight", &m->mix_up, hcd, lr) ||
+        load_ngrams(&p)) goto fail;
+    for (int i = 0; i < c->num_layers; i++) {
+        m->n_layers++;
+        if (load_layer(&p, i)) goto fail;
+    }
+    m->stats.startup_bytes = m->ix.bytes_read;
     m->prefetch = 6;
     m->guess = xmalloc((size_t)LOOKAHEAD_ROWS * c->num_experts * sizeof(float));
     m->guess_layer = -1;
-    m->guess_bias = xcalloc((size_t)c->n_layers * c->num_experts, sizeof(float));
-    m->guess_seen = xcalloc((size_t)c->n_layers, sizeof(int64_t));
-    m->route_clock = xcalloc((size_t)c->n_layers, sizeof(double));
-    m->expert_heat = xmalloc((size_t)c->n_layers * c->num_experts * sizeof(double));
-    for (size_t i = 0; i < (size_t)c->n_layers * c->num_experts; i++) m->expert_heat[i] = -INFINITY;
-    m->ple_cache.free_value = free;
-    // dense weights
-    {
-        char nm[512];
-        if (mw_load(&m->mw, &m->ix, "model.embed_tokens.weight", err) != 0) goto fail;
-        if (mw_load(&m->mw, &m->ix, "lm_head.weight", err) != 0) goto fail;
-        m->embed = mw_find(&m->mw, "model.embed_tokens.weight");
-        m->lm_head = mw_find(&m->mw, "lm_head.weight");
-        snprintf(nm, sizeof(nm), "model.hyper_connection_mixer.hc_norm.weight");
-        if (mw_load_f32(&m->mix_norm, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.hyper_connection_mixer.input_mix_weight_down.weight");
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.hyper_connection_mixer.input_mix_weight_up.weight");
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        m->mix_down = mw_find(&m->mw, "model.hyper_connection_mixer.input_mix_weight_down.weight");
-        m->mix_up = mw_find(&m->mw, "model.hyper_connection_mixer.input_mix_weight_up.weight");
-    }
-    m->n_layers = c->n_layers;
-    for (int i = 0; i < c->n_layers; i++) {
-        qlayer *l = &m->layers[i];
-        l->is_full = c->layer_types[i];
-        l->is_ple = (i == c->ple_layer);
-        char nm[512];
-        if (l->is_full) {
-            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.q_proj.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.k_proj.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.v_proj.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.o_proj.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.q_norm.weight", i);
-            if (mw_load_f32(&l->q_norm, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.k_norm.weight", i);
-            if (mw_load_f32(&l->k_norm, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.indexer.index_qk_proj.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.indexer.q_layernorm.weight", i);
-            if (mw_load_f32(&l->idx_q_norm, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.indexer.k_layernorm.weight", i);
-            if (mw_load_f32(&l->idx_k_norm, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-            char qn[256];
-            snprintf(qn, sizeof(qn), "model.layers.%d.self_attn.q_proj.weight", i);
-            l->q_proj = mw_find(&m->mw, qn);
-            snprintf(qn, sizeof(qn), "model.layers.%d.self_attn.k_proj.weight", i);
-            l->k_proj = mw_find(&m->mw, qn);
-            snprintf(qn, sizeof(qn), "model.layers.%d.self_attn.v_proj.weight", i);
-            l->v_proj = mw_find(&m->mw, qn);
-            snprintf(qn, sizeof(qn), "model.layers.%d.self_attn.o_proj.weight", i);
-            l->o_proj = mw_find(&m->mw, qn);
-            snprintf(qn, sizeof(qn), "model.layers.%d.self_attn.indexer.index_qk_proj.weight", i);
-            l->idx_qk = mw_find(&m->mw, qn);
-        } else {
-            snprintf(nm, sizeof(nm), "model.layers.%d.linear_attn.in_proj_qkv.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.linear_attn.in_proj_z.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.linear_attn.in_proj_a.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.linear_attn.in_proj_b.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.linear_attn.out_proj.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.linear_attn.conv1d.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.linear_attn.norm.weight", i);
-            if (mw_load_f32(&l->lin_norm, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.linear_attn.A_log", i);
-            if (mw_load_f32(&l->a_log, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.linear_attn.dt_bias", i);
-            if (mw_load_f32(&l->dt_bias, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-            char qn[256];
-            snprintf(qn, sizeof(qn), "model.layers.%d.linear_attn.in_proj_qkv.weight", i);
-            l->in_qkv = mw_find(&m->mw, qn);
-            snprintf(qn, sizeof(qn), "model.layers.%d.linear_attn.in_proj_z.weight", i);
-            l->in_z = mw_find(&m->mw, qn);
-            snprintf(qn, sizeof(qn), "model.layers.%d.linear_attn.in_proj_a.weight", i);
-            l->in_a = mw_find(&m->mw, qn);
-            snprintf(qn, sizeof(qn), "model.layers.%d.linear_attn.in_proj_b.weight", i);
-            l->in_b = mw_find(&m->mw, qn);
-            snprintf(qn, sizeof(qn), "model.layers.%d.linear_attn.out_proj.weight", i);
-            l->out_proj = mw_find(&m->mw, qn);
-            snprintf(qn, sizeof(qn), "model.layers.%d.linear_attn.conv1d.weight", i);
-            l->conv1d = mw_find(&m->mw, qn);
-            int conv_dim = 2 * c->linear_num_key_heads * c->linear_key_head_dim +
-                           c->linear_num_value_heads * c->linear_value_head_dim;
-            l->conv_state = xcalloc((size_t)(c->linear_conv_kernel_dim - 1) * conv_dim, sizeof(float));
-            l->rec_state = xcalloc((size_t)c->linear_num_value_heads * c->linear_value_head_dim * c->linear_key_head_dim, sizeof(float));
-        }
-        // moe
-        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.gate.weight", i);
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.shared_expert.gate_proj.weight", i);
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.shared_expert.up_proj.weight", i);
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.shared_expert.down_proj.weight", i);
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.shared_expert_gate.weight", i);
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        char qn[256];
-        snprintf(qn, sizeof(qn), "model.layers.%d.mlp.gate.weight", i);
-        l->gate = mw_find(&m->mw, qn);
-        snprintf(qn, sizeof(qn), "model.layers.%d.mlp.shared_expert.gate_proj.weight", i);
-        l->sh_g = mw_find(&m->mw, qn);
-        snprintf(qn, sizeof(qn), "model.layers.%d.mlp.shared_expert.up_proj.weight", i);
-        l->sh_u = mw_find(&m->mw, qn);
-        snprintf(qn, sizeof(qn), "model.layers.%d.mlp.shared_expert.down_proj.weight", i);
-        l->sh_d = mw_find(&m->mw, qn);
-        snprintf(qn, sizeof(qn), "model.layers.%d.mlp.shared_expert_gate.weight", i);
-        l->sh_gate = mw_find(&m->mw, qn);
-        if (expert_layout_init(m, i, &l->experts, err) != 0) goto fail;
-        // hyper connections
-        snprintf(nm, sizeof(nm), "model.layers.%d.attn_hyper_connection.hc_norm.weight", i);
-        size_t norm_count;
-        if (mw_load_f32(&l->ah_norm, &norm_count, &m->ix, nm, err) != 0) goto fail;
-        dump_values(l->ah_norm, norm_count < 128 ? norm_count : 128, "w_ah_norm_%d.bin", i);
-        snprintf(nm, sizeof(nm), "model.layers.%d.attn_hyper_connection.input_mix_weight_down.weight", i);
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%d.attn_hyper_connection.input_mix_weight_up.weight", i);
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%d.attn_hyper_connection.block_inject_weight.weight", i);
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%d.mlp_hyper_connection.hc_norm.weight", i);
-        if (mw_load_f32(&l->mh_norm, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%d.mlp_hyper_connection.input_mix_weight_down.weight", i);
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%d.mlp_hyper_connection.input_mix_weight_up.weight", i);
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%d.mlp_hyper_connection.block_inject_weight.weight", i);
-        if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-        snprintf(qn, sizeof(qn), "model.layers.%d.attn_hyper_connection.input_mix_weight_down.weight", i);
-        l->ah_down = mw_find(&m->mw, qn);
-        snprintf(qn, sizeof(qn), "model.layers.%d.attn_hyper_connection.input_mix_weight_up.weight", i);
-        l->ah_up = mw_find(&m->mw, qn);
-        snprintf(qn, sizeof(qn), "model.layers.%d.attn_hyper_connection.block_inject_weight.weight", i);
-        l->ah_inject = mw_find(&m->mw, qn);
-        snprintf(qn, sizeof(qn), "model.layers.%d.mlp_hyper_connection.input_mix_weight_down.weight", i);
-        l->mh_down = mw_find(&m->mw, qn);
-        snprintf(qn, sizeof(qn), "model.layers.%d.mlp_hyper_connection.input_mix_weight_up.weight", i);
-        l->mh_up = mw_find(&m->mw, qn);
-        snprintf(qn, sizeof(qn), "model.layers.%d.mlp_hyper_connection.block_inject_weight.weight", i);
-        l->mh_inject = mw_find(&m->mw, qn);
-        // ple
-        if (l->is_ple) {
-            snprintf(nm, sizeof(nm), "model.layers.%d.ple.key_proj.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.ple.value_proj.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.ple.conv1d.weight", i);
-            if (mw_load(&m->mw, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.ple.norm_key.weight", i);
-            if (mw_load_f32(&l->ple_norm_key, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.ple.norm_query.weight", i);
-            if (mw_load_f32(&l->ple_norm_query, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-            snprintf(nm, sizeof(nm), "model.layers.%d.ple.norm_conv.weight", i);
-            if (mw_load_f32(&l->ple_norm_conv, &(size_t){0}, &m->ix, nm, err) != 0) goto fail;
-            snprintf(qn, sizeof(qn), "model.layers.%d.ple.key_proj.weight", i);
-            l->ple_key = mw_find(&m->mw, qn);
-            snprintf(qn, sizeof(qn), "model.layers.%d.ple.value_proj.weight", i);
-            l->ple_val = mw_find(&m->mw, qn);
-            snprintf(qn, sizeof(qn), "model.layers.%d.ple.conv1d.weight", i);
-            l->ple_conv1d = mw_find(&m->mw, qn);
-            int state_len = (c->ple_conv_kernel_size - 1) * c->ngram_size;
-            l->ple_state = xcalloc((size_t)state_len * c->hc_count * c->hidden_size, sizeof(float));
-        }
-    }
-    // cross-check ngram geometry against recomputation
-    {
-        ngram_geo g;
-        memset(&g, 0, sizeof(g));
-        g.ngram_size = c->ngram_size;
-        g.heads_per_ngram = c->heads_per_ngram;
-        g.ngram_heads = (c->ngram_size - 1) * c->heads_per_ngram;
-        g.vocab_size = c->vocab_size;
-        g.eos_token_id = c->eos_token_id;
-        ngram_geo_compute(&g, c->ngram_vocab_size_base, c->seed, 0);
-        for (size_t i = 0; i < m->ng_nheads; i++) {
-            if (g.sizes[i] != m->ng_sizes[i] || g.offsets[i] != m->ng_offsets[i]) {
-                        break;
-            }
-        }
-        for (int i = 0; i < c->ngram_size; i++) {
-            if (g.multipliers[i] != m->ng_mult[i]) {
-                        break;
-            }
-        }
-    }
+    size_t experts = (size_t)c->num_layers * c->num_experts;
+    m->guess_bias = xcalloc(experts, sizeof(float));
+    m->guess_seen = xcalloc(c->num_layers, sizeof(int64_t));
+    m->route_clock = xcalloc(c->num_layers, sizeof(double));
+    m->expert_heat = xmalloc(experts * sizeof(double));
+    for (size_t i = 0; i < experts; i++) m->expert_heat[i] = -INFINITY;
     model_reset_caches(m);
     return m;
 fail:

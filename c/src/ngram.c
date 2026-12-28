@@ -1,9 +1,7 @@
 #include "ngram.h"
 
-#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
-
-#include "util.h"
 
 static const uint64_t GAMMA = 0x9E3779B97F4A7C15ull;
 static const uint64_t M1 = 0xBF58476D1CE4E5B9ull;
@@ -37,8 +35,8 @@ static int64_t nth_prime_after(int64_t start, int64_t count) {
 void ngram_geo_compute(ngram_geo *g, int64_t ngram_vocab_size_base,
                        int64_t seed, int ple_layer_index) {
     g->ngram_heads = (g->ngram_size - 1) * g->heads_per_ngram;
-    if (g->ngram_heads > NGRAM_MAX_HEADS) {
-        fprintf(stderr, "ngram_geo_compute: too many heads\n");
+    if (g->ngram_heads > NGRAM_MAX_HEADS || g->ngram_size > NGRAM_MAX_SIZE) {
+        fprintf(stderr, "ngram_geo_compute: invalid geometry\n");
         abort();
     }
     int64_t offset = 0;
@@ -59,36 +57,33 @@ void ngram_geo_compute(ngram_geo *g, int64_t ngram_vocab_size_base,
     }
 }
 
-void ngram_indices(const ngram_geo *g, const int64_t *tokens, size_t n,
-                   int64_t *out) {
-    int hpn = g->heads_per_ngram;
-    int64_t *prev = xmalloc(n * sizeof(int64_t));
-    int64_t last_eos = -1;
+void ngram_reset(const ngram_geo *g, int64_t *history) {
+    for (int i = 0; i < g->ngram_size - 1; i++) history[i] = g->eos_token_id;
+}
+
+void ngram_update(const ngram_geo *g, int64_t *history, const int64_t *tokens,
+                  size_t n, int64_t *out) {
     for (size_t t = 0; t < n; t++) {
-        prev[t] = last_eos;
-        if (tokens[t] == g->eos_token_id) last_eos = (int64_t)t;
-    }
-    for (size_t t = 0; t < n; t++) {
-        int64_t *o = out + t * g->ngram_heads;
-        for (int p = 1; p < g->ngram_size; p++) {
-            int64_t mixed = 0;
-            for (int q = 0; q <= p; q++) {
-                int64_t tok = g->eos_token_id;
-                int64_t src = (int64_t)t - q;
-                // shift-right: use tokens[t-q] only when t-q >= 0 and the
-                // previous q tokens do not cross an eos boundary
-                if (src >= 0 && (int64_t)t - (prev[t] + 1) >= q) {
-                    tok = tokens[src];
-                }
-                mixed ^= tok * g->multipliers[q];
-            }
-            for (int h = 0; h < hpn; h++) {
-                int64_t head = (p - 1) * hpn + h;
-                int64_t m = mixed % g->sizes[head];
-                if (m < 0) m += g->sizes[head];
-                o[head] = m + g->offsets[head];
+        int64_t prev = tokens[t];
+        uint64_t mixed = (uint64_t)prev * g->multipliers[0];
+        int head = 0;
+        for (int q = 1; q < g->ngram_size; q++) {
+            int64_t token = history[q - 1];
+            history[q - 1] = prev;
+            prev = token;
+            mixed ^= (uint64_t)token * g->multipliers[q];
+            for (int h = 0; h < g->heads_per_ngram; h++, head++) {
+                int64_t rem = (int64_t)mixed % g->sizes[head];
+                if (rem < 0) rem += g->sizes[head];
+                *out++ = rem + g->offsets[head];
             }
         }
+        if (tokens[t] == g->eos_token_id) ngram_reset(g, history);
     }
-    free(prev);
+}
+
+void ngram_indices(const ngram_geo *g, const int64_t *tokens, size_t n, int64_t *out) {
+    int64_t history[NGRAM_MAX_SIZE - 1];
+    ngram_reset(g, history);
+    ngram_update(g, history, tokens, n, out);
 }

@@ -45,7 +45,7 @@ typedef struct {
     st_tensor *tensors;
     size_t ntensors, cap;
     io_pool pool, small_pool;
-    // io stats
+    // synchronous reads only. asynchronous jobs track their own I/O.
     uint64_t pread_calls;
     uint64_t bytes_read;
     uint64_t rows_read;

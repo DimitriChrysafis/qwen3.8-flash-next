@@ -68,6 +68,22 @@ static void test_batched_rows(void) {
     CHECK(st_read_rows(&ix, t, block, 4, outb, &err) == 0);
     for (int i = 0; i < 4; i++) CHECK(outb[i * 32] == (uint8_t)(10 + i));
 
+    uint64_t calls = ix.pread_calls, bytes = ix.bytes_read;
+    int64_t scatter[390];
+    uint8_t output[390 * 32];
+    for (int i = 0; i < 390; i++) scatter[i] = (129 - (i % 130)) + 270;
+    CHECK(st_read_rows(&ix, t, scatter, 390, output, &err) == 0);
+    CHECK(ix.pread_calls == calls + 3);
+    CHECK(ix.bytes_read == bytes + 130 * 32);
+    for (int i = 0; i < 390; i++) {
+        CHECK(output[i * 32] == (uint8_t)scatter[i]);
+        CHECK(output[i * 32 + 31] == (uint8_t)scatter[i]);
+    }
+    CHECK(st_read_rows(&ix, t, NULL, 0, NULL, &err) == 0);
+    CHECK(ix.pread_calls == calls + 3);
+    CHECK(truncate(path, (off_t)t->offset + 18) == 0);
+    CHECK(st_read_rows(&ix, t, rows + 1, 1, out1, &err) != 0);
+
     // out of range
     int64_t bad[] = {1000};
     CHECK(st_read_rows(&ix, t, bad, 1, out1, &err) != 0);
@@ -75,7 +91,7 @@ static void test_batched_rows(void) {
     memset(&err, 0, sizeof(err));
     CHECK(st_read_rows(&ix, t, bad2, 1, out1, &err) != 0);
 
-    CHECK(ix.rows_read == 8 + 1 + 4);
+    CHECK(ix.rows_read == 8 + 1 + 4 + 390);
     st_index_close(&ix);
     unlink(path);
     rmdir(dir);

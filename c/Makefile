@@ -21,7 +21,7 @@ $(OBJDIR)/%.o: src/%.c | $(OBJDIR)
 $(BIN): $(LIBOBJ) $(OBJDIR)/main.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-TESTS = test_json test_safetensors test_reader test_cache test_kernel test_model test_tokenizer test_chat test_sampling
+TESTS = test_json test_safetensors test_reader test_cache test_kernel test_ngram test_model test_tokenizer test_chat test_sampling
 
 test: $(TESTS)
 	@for t in $(TESTS); do ./$$t || exit 1; done

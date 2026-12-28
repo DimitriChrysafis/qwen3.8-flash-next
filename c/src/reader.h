@@ -15,6 +15,7 @@ struct io_job {
     size_t nrows;
     uint8_t *out;      // caller buffer of nrows * row_bytes
     int status;        // 0 on success, errno otherwise
+    uint64_t pread_calls, bytes_read;
     int done;
     pthread_mutex_t lock;
     pthread_cond_t cv;
@@ -25,19 +26,18 @@ typedef struct {
     int nthreads;
     io_job **queue;
     int head, tail, cap;
-    int inflight;
     int stop;
     pthread_mutex_t lock;
     pthread_cond_t cv_jobs;
-    pthread_cond_t cv_idle;
 } io_pool;
 
-void io_pool_init(io_pool *p, int nthreads);
+int io_read_rows(io_job *job);
+int io_pool_init(io_pool *p, int nthreads);
 
 // enqueue a job; job must stay alive until io_job_wait returns.
 void io_pool_submit(io_pool *p, io_job *job);
 
-// block until the job is done; returns status.
+// wait once per submitted job. releases the job synchronization primitives.
 int io_job_wait(io_job *job);
 
 // whether the job has finished, without blocking

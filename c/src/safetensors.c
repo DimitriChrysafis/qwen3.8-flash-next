@@ -283,8 +283,12 @@ int st_index_open(st_index *ix, const char *dir, int io_workers, err_t *err) {
     }
     // sort by name for binary search
     qsort(ix->tensors, ix->ntensors, sizeof(st_tensor), cmp_tensor_name);
-    io_pool_init(&ix->pool, io_workers);
-    io_pool_init(&ix->small_pool, SMALL_READ_WORKERS);
+    int rc = io_pool_init(&ix->pool, io_workers);
+    if (!rc) rc = io_pool_init(&ix->small_pool, SMALL_READ_WORKERS);
+    if (rc) {
+        err_set(err, "cannot start reader pool: %s", strerror(rc));
+        goto out;
+    }
     status = 0;
 out:
     closedir(d);
@@ -350,9 +354,9 @@ int st_read_tensor(st_index *ix, st_tensor *t, void *out, err_t *err) {
     return 0;
 }
 
-int st_read_rows(st_index *ix, st_tensor *t, const int64_t *rows, size_t nrows,
-                 void *out, err_t *err) {
-    if (t->ndim == 0 || t->shape[0] == 0) {
+static int row_job(st_index *ix, st_tensor *t, const int64_t *rows, size_t nrows,
+                   void *out, io_job *job, err_t *err) {
+    if (!t->ndim || !t->shape[0]) {
         err_set(err, "tensor %s has no rows", t->name);
         return -1;
     }
@@ -363,18 +367,20 @@ int st_read_rows(st_index *ix, st_tensor *t, const int64_t *rows, size_t nrows,
             return -1;
         }
     }
-    uint64_t row_bytes = t->nbytes / (uint64_t)t->shape[0];
+    *job = (io_job){.fd = ix->fds[t->file], .base = t->offset,
+                    .row_bytes = t->nbytes / (uint64_t)t->shape[0],
+                    .rows = rows, .nrows = nrows, .out = out};
+    return 0;
+}
+
+int st_read_rows(st_index *ix, st_tensor *t, const int64_t *rows, size_t nrows,
+                 void *out, err_t *err) {
     io_job job;
-    memset(&job, 0, sizeof(job));
-    job.fd = ix->fds[t->file];
-    job.base = t->offset;
-    job.row_bytes = row_bytes;
-    job.rows = rows;
-    job.nrows = nrows;
-    job.out = out;
-    io_pool_submit(&ix->pool, &job);
-    int status = io_job_wait(&job);
-    if (status != 0) {
+    if (row_job(ix, t, rows, nrows, out, &job, err)) return -1;
+    int status = io_read_rows(&job);
+    ix->pread_calls += job.pread_calls;
+    ix->bytes_read += job.bytes_read;
+    if (status) {
         err_set(err, "row read failed for %s: %s", t->name, strerror(status));
         return -1;
     }
@@ -382,21 +388,9 @@ int st_read_rows(st_index *ix, st_tensor *t, const int64_t *rows, size_t nrows,
     return 0;
 }
 
-// async variant: submit only; complete with io_job_wait. the tensor and the
-// out buffer must stay alive until the wait returns.
 int st_read_rows_async(st_index *ix, st_tensor *t, const int64_t *rows,
                        size_t nrows, void *out, io_job *job) {
-    if (t->ndim == 0 || t->shape[0] == 0) return -1;
-    for (size_t i = 0; i < nrows; i++) {
-        if (rows[i] < 0 || rows[i] >= t->shape[0]) return -1;
-    }
-    memset(job, 0, sizeof(*job));
-    job->fd = ix->fds[t->file];
-    job->base = t->offset;
-    job->row_bytes = t->nbytes / (uint64_t)t->shape[0];
-    job->rows = rows;
-    job->nrows = nrows;
-    job->out = out;
+    if (row_job(ix, t, rows, nrows, out, job, NULL)) return -1;
     io_pool_submit(nrows * job->row_bytes < SMALL_READ_BYTES ? &ix->small_pool : &ix->pool, job);
     return 0;
 }

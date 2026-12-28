@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
+#include <unistd.h>
 
 #include "model.h"
 #include "ngram.h"
@@ -28,14 +28,19 @@ static float frand(void) {
 typedef struct {
     char name[160];
     int is_i64;
-    int is_q4;
+    int is_q4, is_f32;
     int ndim;
     int64_t shape[3];
     size_t n; // element count
 } tplan;
 
-static void build_tiny_dir(const char *dir, int HC) {
-    mkdir(dir, 0700);
+enum fixture { DENSE, PACKED, Q4_CONV };
+
+static uint64_t build_tiny_dir(const char *dir, int HC, enum fixture type) {
+    int packed = type == PACKED;
+    int shared = packed ? 64 : 32;
+    int taps = type == Q4_CONV ? 32 : 4;
+    int ple = packed ? 1 : 0;
     enum { D = 32, LR = 32, VOCAB = 64, LAYERS = 2 };
     const int HCD = HC * D;
     enum { CONV_DIM = 48, VALUE_DIM = 32 };
@@ -101,7 +106,7 @@ static void build_tiny_dir(const char *dir, int HC) {
             snprintf(nm, sizeof(nm), "%s.linear_attn.out_proj.weight", L);
             TP(nm, 0, 2, D, VALUE_DIM, 0, (size_t)D * VALUE_DIM);
             snprintf(nm, sizeof(nm), "%s.linear_attn.conv1d.weight", L);
-            TP(nm, 0, 3, CONV_DIM, 4, 1, (size_t)CONV_DIM * 4);
+            TP(nm, 0, type == Q4_CONV ? 2 : 3, CONV_DIM, taps, 1, (size_t)CONV_DIM * taps);
             snprintf(nm, sizeof(nm), "%s.linear_attn.norm.weight", L);
             TP(nm, 0, 1, 16, 0, 0, 16);
             snprintf(nm, sizeof(nm), "%s.linear_attn.A_log", L);
@@ -114,7 +119,7 @@ static void build_tiny_dir(const char *dir, int HC) {
         for (int p = 0; p < 3; p++) {
             const char *proj = p == 0 ? "gate_proj" : p == 1 ? "up_proj" : "down_proj";
             snprintf(nm, sizeof(nm), "%s.mlp.shared_expert.%s.weight", L, proj);
-            TP(nm, 0, 2, 32, D, 0, (size_t)32 * D);
+            TP(nm, 0, 2, p == 2 ? D : shared, p == 2 ? shared : D, 0, (size_t)shared * D);
             snprintf(nm, sizeof(nm), "%s.mlp.switch_mlp.%s.weight", L, proj);
             TP(nm, 0, 3, 4, 32, D, (size_t)4 * 32 * D);
         }
@@ -131,7 +136,7 @@ static void build_tiny_dir(const char *dir, int HC) {
             snprintf(nm, sizeof(nm), "%s.%s.block_inject_weight.weight", L, hpname);
             TP(nm, 0, 2, HC, HCD, 0, (size_t)HC * HCD);
         }
-        if (layer == 0) {
+        if (layer == ple) {
             for (int shard = 0; shard < 2; shard++) {
                 snprintf(nm, sizeof(nm),
                          "%s.ple.ple_embedding.ngram_embedding.shard_%d.weight", L, shard);
@@ -162,40 +167,40 @@ static void build_tiny_dir(const char *dir, int HC) {
     TP("model.hyper_connection_mixer.input_mix_weight_up.weight", 0, 2, HCD, LR, 0, (size_t)HCD * LR);
 #undef TP
 
-    for (size_t i = 0; i < np; i++) {
-        if (strstr(plan[i].name, "switch_mlp.") && !strstr(plan[i].name, ".scales") &&
-            !strstr(plan[i].name, ".biases")) {
-            plan[i].is_q4 = 1;
-            plan[i].shape[2] /= 8;
-            plan[i].n /= 8;
-        }
-    }
-    for (size_t i = 0; i < np; i++) {
-        if (!plan[i].is_q4) continue;
-        size_t nl = strlen(plan[i].name);
-        if (nl > 7 && strcmp(plan[i].name + nl - 7, ".weight") == 0) nl -= 7;
-        for (int side = 0; side < 2; side++) {
+    size_t weights = np;
+    for (size_t i = 0; i < weights; i++) {
+        tplan *w = &plan[i];
+        int expert = strstr(w->name, "switch_mlp.") != NULL;
+        int output = !strcmp(w->name, "lm_head.weight");
+        int conv = type == Q4_CONV && strstr(w->name, "linear_attn.conv1d.");
+        int quantized = output || strstr(w->name, "embed_tokens.") ||
+                        strstr(w->name, "ngram_embedding.shard_") || strstr(w->name, ".ple.key_proj.");
+        if (!expert && !conv && !(packed && quantized)) continue;
+        w->is_q4 = 1;
+        w->shape[w->ndim - 1] /= 8;
+        w->n /= 8;
+        for (int side = 0; side < (output ? 1 : 2); side++) {
             tplan *tp = &plan[np++];
-            snprintf(tp->name, sizeof(tp->name), "%.*s.%s", (int)nl,
-                     plan[i].name, side == 0 ? "scales" : "biases");
-            tp->ndim = 3;
-            tp->shape[0] = plan[i].shape[0];
-            tp->shape[1] = plan[i].shape[1];
-            tp->shape[2] = 1;
-            tp->n = (size_t)(plan[i].shape[0] * plan[i].shape[1]);
+            snprintf(tp->name, sizeof(tp->name), "%.*s.%s", (int)strlen(w->name) - 7,
+                     w->name, side ? "biases" : "scales");
+            tp->ndim = w->ndim;
+            memcpy(tp->shape, w->shape, sizeof(tp->shape));
+            tp->shape[tp->ndim - 1] /= 4;
+            tp->n = w->n / 4;
+            tp->is_f32 = output || (packed && strstr(w->name, "embed_tokens."));
         }
     }
 
     // compute offsets and write the header
-    uint64_t off = 0;
+    uint64_t off = 0, startup = 0;
     char *hdr = xmalloc(1 << 20);
     size_t hp = 0;
     hp += (size_t)snprintf(hdr + hp, 1 << 20, "{");
     for (size_t i = 0; i < np; i++) {
         tplan *tp = &plan[i];
         if (i) hdr[hp++] = ',';
-        const char *dt = tp->is_i64 ? "I64" : tp->is_q4 ? "U32" : "BF16";
-        size_t el = tp->is_i64 ? 8 : tp->is_q4 ? 4 : 2;
+        const char *dt = tp->is_i64 ? "I64" : tp->is_q4 ? "U32" : tp->is_f32 ? "F32" : "BF16";
+        size_t el = tp->is_i64 ? 8 : (tp->is_q4 || tp->is_f32) ? 4 : 2;
         hp += (size_t)snprintf(hdr + hp, (1 << 20) - hp,
                                "\"%s\":{\"dtype\":\"%s\",\"shape\":[", tp->name, dt);
         for (int d = 0; d < tp->ndim; d++) {
@@ -207,6 +212,8 @@ static void build_tiny_dir(const char *dir, int HC) {
                                (unsigned long long)off,
                                (unsigned long long)(off + tp->n * el));
         off += (uint64_t)tp->n * el;
+        if (!strstr(tp->name, "switch_mlp.") && !strstr(tp->name, "ngram_embedding.shard_") &&
+            !strstr(tp->name, "embed_tokens.")) startup += tp->n * el;
     }
     hp += (size_t)snprintf(hdr + hp, 1 << 20, "}");
     uint64_t hlen = hp;
@@ -237,18 +244,13 @@ static void build_tiny_dir(const char *dir, int HC) {
             }
             fwrite(vals, 8, tp->n, f);
         } else if (tp->is_q4) {
-            for (size_t e = 0; e < (size_t)tp->shape[0]; e++) {
-                for (size_t r = 0; r < (size_t)tp->shape[1]; r++) {
-                    for (size_t k = 0; k < D; k++) buf[k] = frand() * 0.3f;
-                    uint32_t word[4] = {0};
-                    for (size_t k = 0; k < D; k++) {
-                        int nib = (int)(buf[k] * 8.0f);
-                        if (nib < 0) nib = 0;
-                        if (nib > 15) nib = 15;
-                        word[k / 8] |= (uint32_t)nib << (4 * (k % 8));
-                    }
-                    fwrite(word, 4, 4, f);
+            for (size_t k = 0; k < tp->n; k++) {
+                uint32_t word = 0;
+                for (int j = 0; j < 8; j++) {
+                    int nib = (int)(frand() * 0.3f * 8.0f);
+                    if (nib > 0) word |= (uint32_t)nib << (4 * j);
                 }
+                fwrite(&word, sizeof(word), 1, f);
             }
         } else {
             for (size_t k = 0; k < tp->n; k++) buf[k] = frand() * 0.3f;
@@ -261,6 +263,10 @@ static void build_tiny_dir(const char *dir, int HC) {
                 for (size_t k = 0; k < tp->n; k++) buf[k] = 0.125f;
             } else if (strstr(tp->name, ".biases")) {
                 for (size_t k = 0; k < tp->n; k++) buf[k] = 0.0f;
+            }
+            if (tp->is_f32) {
+                fwrite(buf, sizeof(float), tp->n, f);
+                continue;
             }
             for (size_t k = 0; k < tp->n; k++) {
                 uint16_t b = f32_to_bf16(buf[k]);
@@ -282,9 +288,9 @@ static void build_tiny_dir(const char *dir, int HC) {
             "\"layer_types\":[\"linear_attention\",\"full_attention\"],"
             "\"linear_num_key_heads\":1,\"linear_num_value_heads\":2,"
             "\"linear_key_head_dim\":8,\"linear_value_head_dim\":16,"
-            "\"linear_conv_kernel_dim\":4,\"num_experts\":4,\"num_experts_per_tok\":2,"
-            "\"moe_intermediate_size\":32,\"shared_expert_intermediate_size\":32,"
-            "\"hc_count\":%d,\"hc_lowrank\":32,\"ple_layer_ids\":[1],"
+            "\"linear_conv_kernel_dim\":%d,\"num_experts\":4,\"num_experts_per_tok\":2,"
+            "\"moe_intermediate_size\":32,\"shared_expert_intermediate_size\":%d,"
+            "\"hc_count\":%d,\"hc_lowrank\":32,\"ple_layer_ids\":[%d],"
             "\"ple_embed_dim\":64,\"ple_conv_kernel_size\":2,\"ngram_size\":3,"
             "\"heads_per_ngram\":1,\"ngram_vocab_size_base\":31,"
             "\"make_ngram_vocab_size_divisible_by\":8,\"split_ngram_parts\":2,"
@@ -294,8 +300,9 @@ static void build_tiny_dir(const char *dir, int HC) {
             "\"rope_parameters\":{\"rope_theta\":10000.0,"
             "\"partial_rotary_factor\":0.5},\"rms_norm_eps\":1e-6,"
             "\"tie_word_embeddings\":false},\"vision_config\":{},\"quantization\":{"
-            "\"group_size\":32,\"bits\":4}}", HC);
+            "\"group_size\":%d,\"bits\":4}}", taps, shared, HC, ple + 1, packed ? 64 : 32);
     fclose(f);
+    return startup;
 }
 
 static int run_forward(qmodel *m, int dump) {
@@ -345,14 +352,19 @@ static int run_forward(qmodel *m, int dump) {
     return 0;
 }
 
-static int check_model(const char *dir, int dump) {
+static int check_model(const char *dir, uint64_t startup) {
     err_t err = {0};
     qmodel *m = model_load(dir, 4, 1ull << 20, 1ull << 20, &err);
     if (!m) {
         fprintf(stderr, "model_load failed: %s\n", err.msg);
         return 1;
     }
-    int rc = run_forward(m, dump);
+    int rc = run_forward(m, !startup);
+    if (startup && model_stats(m)->startup_bytes != startup) {
+        fprintf(stderr, "unexpected startup reads: %llu, expected %llu\n",
+                (unsigned long long)model_stats(m)->startup_bytes, (unsigned long long)startup);
+        rc = 1;
+    }
     const qstats *st = model_stats(m);
     printf("expert loads: %llu, ple loads: %llu\n",
            (unsigned long long)st->expert_loads, (unsigned long long)st->ple_loads);
@@ -365,10 +377,25 @@ static int check_model(const char *dir, int dump) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1) return check_model(argv[1], 1);
-    const char *dir = "/tmp/qwen_tiny_c";
-    build_tiny_dir(dir, 4);
-    if (check_model(dir, 0)) return 1;
-    build_tiny_dir("/tmp/qwen_tiny_c_hc2", 2);
-    return check_model("/tmp/qwen_tiny_c_hc2", 0);
+    if (argc > 1) return check_model(argv[1], 0);
+    char dir[] = "/tmp/qwen_model_XXXXXX";
+    if (!mkdtemp(dir)) return 1;
+    int rc = check_model(dir, build_tiny_dir(dir, 4, DENSE)) ||
+             check_model(dir, build_tiny_dir(dir, 2, DENSE)) ||
+             check_model(dir, build_tiny_dir(dir, 4, PACKED));
+    build_tiny_dir(dir, 4, Q4_CONV);
+    err_t err = {0};
+    qmodel *m = model_load(dir, 2, 1 << 20, 1 << 20, &err);
+    if (m || !strstr(err.msg, "BF16 depthwise convolution")) {
+        fprintf(stderr, "expected unsupported convolution error, got %s\n", err.msg);
+        rc = 1;
+    }
+    model_free(m);
+    char path[128];
+    snprintf(path, sizeof(path), "%s/model.safetensors", dir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/config.json", dir);
+    unlink(path);
+    rmdir(dir);
+    return rc;
 }

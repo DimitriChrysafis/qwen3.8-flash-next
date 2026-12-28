@@ -15,6 +15,7 @@
 typedef struct qmodel qmodel;
 
 typedef struct {
+    uint64_t startup_bytes;
     uint64_t expert_loads, expert_bytes;
     uint64_t ple_loads, ple_bytes;
     double expert_wait_seconds, ple_wait_seconds;
@@ -22,7 +23,7 @@ typedef struct {
     double forward_seconds;
 } qstats;
 
-// load config.json + all non-streamed weights. expert/ple rows stay on disk.
+// load resident weights. input embeddings, experts and PLE rows stay on disk.
 qmodel *model_load(const char *dir, int io_workers, uint64_t expert_budget,
                    uint64_t ple_budget, err_t *err);
 

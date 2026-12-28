@@ -3,113 +3,82 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
-// merge contiguous runs of unique row indices and pread each run in one
-// syscall, then scatter into the output buffer in request order. mirrors the
-// rowio c extension behavior.
-static int read_rows_impl(int fd, uint64_t base, uint64_t row_bytes,
-                          const int64_t *rows, size_t nrows, uint8_t *out,
-                          uint64_t *pread_calls_out, uint64_t *bytes_out) {
-    if (nrows == 0) {
-        *pread_calls_out = 0;
-        *bytes_out = 0;
-        return 0;
-    }
-    if (row_bytes == 0) {
-        *pread_calls_out = 1;
-        *bytes_out = 0;
-        return 0;
-    }
+enum { MAX_RUN = 64 };
 
-    size_t *order = malloc(nrows * sizeof(size_t));
-    if (!order) return ENOMEM;
-    for (size_t i = 0; i < nrows; i++) order[i] = i;
-    // sort indices by row, stable
-    for (size_t i = 1; i < nrows; i++) {
-        size_t key = order[i];
-        size_t j = i;
-        while (j > 0 && rows[order[j - 1]] > rows[key]) {
-            order[j] = order[j - 1];
-            j--;
-        }
-        order[j] = key;
-    }
+typedef struct {
+    int64_t row;
+    size_t position;
+} request;
 
-    // largest contiguous run decides the scratch block size
-    uint64_t max_run = row_bytes;
-    {
-        size_t i = 0;
-        while (i < nrows) {
-            int64_t start_row = rows[order[i]];
-            int64_t expect = start_row;
-            while (i < nrows && rows[order[i]] == expect) {
-                size_t k = i;
-                while (k < nrows && rows[order[k]] == expect) k++;
-                i = k;
-                expect++;
-            }
-            uint64_t run_bytes = (uint64_t)(expect - start_row) * row_bytes;
-            if (run_bytes > max_run) max_run = run_bytes;
-        }
-    }
+static int by_row(const void *a, const void *b) {
+    const request *x = a, *y = b;
+    return (x->row > y->row) - (x->row < y->row);
+}
 
-    uint8_t *block = malloc((size_t)max_run);
-    if (!block) {
-        free(order);
-        return ENOMEM;
+static int read_run(io_job *job, int64_t row, struct iovec *iov, int count) {
+    off_t off = (off_t)(job->base + row * job->row_bytes);
+    while (count) {
+        ssize_t n = count == 1 ? pread(job->fd, iov->iov_base, iov->iov_len, off)
+                               : preadv(job->fd, iov, count, off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return errno;
+        if (!n) return EIO;
+        job->pread_calls++;
+        job->bytes_read += n;
+        off += n;
+        while (count && (size_t)n >= iov->iov_len) {
+            n -= (ssize_t)iov->iov_len;
+            iov++;
+            count--;
+        }
+        if (n) {
+            iov->iov_base = (uint8_t *)iov->iov_base + n;
+            iov->iov_len -= (size_t)n;
+        }
     }
-
-    uint64_t calls = 0, total = 0;
-    size_t i = 0;
-    while (i < nrows) {
-        int64_t start_row = rows[order[i]];
-        // find run of consecutive unique rows
-        size_t j = i;
-        int64_t expect = start_row;
-        while (j < nrows && rows[order[j]] == expect) {
-            // skip duplicates within the run
-            size_t k = j;
-            while (k < nrows && rows[order[k]] == expect) k++;
-            j = k;
-            expect++;
-        }
-        uint64_t run_rows = (uint64_t)(expect - start_row);
-        uint64_t run_bytes = run_rows * row_bytes;
-        size_t off = 0;
-        while (off < run_bytes) {
-            ssize_t n = pread(fd, block, run_bytes - off,
-                              (off_t)(base + (uint64_t)start_row * row_bytes + off));
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                free(block);
-                free(order);
-                return errno;
-            }
-            if (n == 0) {
-                free(block);
-                free(order);
-                return EIO;
-            }
-            off += (size_t)n;
-            calls++;
-        }
-        total += run_bytes;
-        // scatter: for each request in the run (including dupes), copy its row
-        size_t r = i;
-        while (r < nrows && rows[order[r]] < expect) {
-            size_t row = (size_t)rows[order[r]];
-            memcpy(out + order[r] * row_bytes,
-                   block + (row - (size_t)start_row) * row_bytes, row_bytes);
-            r++;
-        }
-        i = r;
-    }
-    free(block);
-    free(order);
-    *pread_calls_out = calls;
-    *bytes_out = total;
     return 0;
+}
+
+int io_read_rows(io_job *job) {
+    job->pread_calls = job->bytes_read = 0;
+    size_t n = job->nrows, width = job->row_bytes;
+    if (!n || !width) return 0;
+    if (n == 1) {
+        struct iovec one = {job->out, width};
+        return read_run(job, job->rows[0], &one, 1);
+    }
+
+    request local[MAX_RUN];
+    request *order = n <= MAX_RUN ? local : malloc(n * sizeof(*order));
+    if (!order) return ENOMEM;
+    int sorted = 1;
+    for (size_t i = 0; i < n; i++) {
+        order[i] = (request){job->rows[i], i};
+        if (i && job->rows[i] < job->rows[i - 1]) sorted = 0;
+    }
+    if (!sorted) qsort(order, n, sizeof(*order), by_row);
+
+    int status = 0;
+    for (size_t at = 0; at < n && !status;) {
+        struct iovec iov[MAX_RUN];
+        int count = 0;
+        size_t first = at;
+        while (at < n && count < MAX_RUN && order[at].row == order[first].row + count) {
+            iov[count++] = (struct iovec){job->out + order[at].position * width, width};
+            do at++; while (at < n && order[at].row == order[at - 1].row);
+        }
+        status = read_run(job, order[first].row, iov, count);
+        for (size_t i = first + 1; !status && i < at; i++) {
+            if (order[i].row == order[i - 1].row)
+                memcpy(job->out + order[i].position * width,
+                       job->out + order[i - 1].position * width, width);
+        }
+    }
+    if (order != local) free(order);
+    return status;
 }
 
 static void *worker_main(void *arg) {
@@ -127,38 +96,36 @@ static void *worker_main(void *arg) {
         p->head = (p->head + 1) % p->cap;
         pthread_mutex_unlock(&p->lock);
 
-        uint64_t calls = 0, bytes = 0;
-        job->status = read_rows_impl(job->fd, job->base, job->row_bytes,
-                                     job->rows, job->nrows, job->out, &calls,
-                                     &bytes);
+        job->status = io_read_rows(job);
 
-        // signal under the job lock so the waiter's check-and-wait cannot
-        // race with our set-and-broadcast (lost wakeup otherwise)
         pthread_mutex_lock(&job->lock);
         job->done = 1;
         pthread_cond_broadcast(&job->cv);
         pthread_mutex_unlock(&job->lock);
-
-        pthread_mutex_lock(&p->lock);
-        p->inflight--;
-        if (p->inflight == 0) pthread_cond_broadcast(&p->cv_idle);
-        pthread_mutex_unlock(&p->lock);
     }
 }
 
-void io_pool_init(io_pool *p, int nthreads) {
+int io_pool_init(io_pool *p, int nthreads) {
     memset(p, 0, sizeof(*p));
     if (nthreads < 1) nthreads = 1;
-    p->nthreads = nthreads;
     p->cap = 256;
     p->queue = calloc(p->cap, sizeof(io_job *));
     pthread_mutex_init(&p->lock, NULL);
     pthread_cond_init(&p->cv_jobs, NULL);
-    pthread_cond_init(&p->cv_idle, NULL);
     p->threads = calloc(nthreads, sizeof(pthread_t));
-    for (int i = 0; i < nthreads; i++) {
-        pthread_create(&p->threads[i], NULL, worker_main, p);
+    if (!p->queue || !p->threads) {
+        io_pool_destroy(p);
+        return ENOMEM;
     }
+    while (p->nthreads < nthreads) {
+        int rc = pthread_create(&p->threads[p->nthreads], NULL, worker_main, p);
+        if (rc) {
+            io_pool_destroy(p);
+            return rc;
+        }
+        p->nthreads++;
+    }
+    return 0;
 }
 
 void io_pool_submit(io_pool *p, io_job *job) {
@@ -167,7 +134,7 @@ void io_pool_submit(io_pool *p, io_job *job) {
     pthread_mutex_init(&job->lock, NULL);
     pthread_cond_init(&job->cv, NULL);
     pthread_mutex_lock(&p->lock);
-    while ((p->tail + 1) % p->cap == p->head) {
+    if ((p->tail + 1) % p->cap == p->head) {
         // grow ring
         int ncap = p->cap * 2;
         io_job **nq = calloc(ncap, sizeof(io_job *));
@@ -181,7 +148,6 @@ void io_pool_submit(io_pool *p, io_job *job) {
     }
     p->queue[p->tail] = job;
     p->tail = (p->tail + 1) % p->cap;
-    p->inflight++;
     pthread_cond_signal(&p->cv_jobs);
     pthread_mutex_unlock(&p->lock);
 }
@@ -190,6 +156,8 @@ int io_job_wait(io_job *job) {
     pthread_mutex_lock(&job->lock);
     while (!job->done) pthread_cond_wait(&job->cv, &job->lock);
     pthread_mutex_unlock(&job->lock);
+    pthread_cond_destroy(&job->cv);
+    pthread_mutex_destroy(&job->lock);
     return job->status;
 }
 
@@ -210,5 +178,5 @@ void io_pool_destroy(io_pool *p) {
     free(p->queue);
     pthread_mutex_destroy(&p->lock);
     pthread_cond_destroy(&p->cv_jobs);
-    pthread_cond_destroy(&p->cv_idle);
+    p->nthreads = 0;
 }
