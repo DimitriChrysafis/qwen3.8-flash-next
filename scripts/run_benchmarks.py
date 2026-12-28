@@ -67,6 +67,7 @@ def run_case(args: argparse.Namespace, name: str, prompt: str) -> dict[str, obje
         "--ple-prefetch",
         str(args.ple_prefetch),
         *(["--direct-io"] if args.direct_io else []),
+        *(["--expert-pack", str(args.expert_pack)] if args.expert_pack else []),
         "benchmark",
         "--prompt",
         prompt,

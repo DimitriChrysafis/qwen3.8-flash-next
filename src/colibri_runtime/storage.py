@@ -153,12 +153,17 @@ class RowPool:
         self._views = []
 
 
+def _disable_file_cache(fd: int) -> None:
+    with contextlib.suppress(AttributeError, OSError):
+        fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+
+
 def _open(path: Path, direct: bool) -> int:
     fd = os.open(path, os.O_RDONLY)
     with contextlib.suppress(AttributeError, OSError):
         fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
-        if direct:
-            fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+    if direct:
+        _disable_file_cache(fd)
     return fd
 
 

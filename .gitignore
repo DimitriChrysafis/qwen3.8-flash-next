@@ -17,3 +17,6 @@ c/qwen38
 # local notes
 todo.md
 TODO.md
+
+# local expert packs
+*.experts

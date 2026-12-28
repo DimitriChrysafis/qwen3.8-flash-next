@@ -7,6 +7,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from .expert_pack import ExpertLayout
 from .model import Model, ModelArgs
 from .storage import SafeTensorIndex
 from .streaming import ExpertStore, PLEStore
@@ -14,6 +15,23 @@ from .streaming import ExpertStore, PLEStore
 
 def _is_streamed(name: str) -> bool:
     return ".mlp.switch_mlp." in name or ".ple.ple_embedding.ngram_embedding.shard_" in name
+
+
+def _config(path: Path) -> tuple[ModelArgs, dict[str, Any]]:
+    if not path.is_dir():
+        raise NotADirectoryError(path)
+    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError("config.json must contain an object")
+    args = ModelArgs.from_dict(config)
+    return args, config
+
+
+def pack_experts(path: str | Path, output: str | Path, *, verify: bool = False) -> int:
+    args, _ = _config(Path(path))
+    with SafeTensorIndex(path, direct=True) as index:
+        layout = ExpertLayout(index, args.text.num_hidden_layers, args.text.num_experts)
+        return layout.write(Path(output), verify)
 
 
 def load_model(
@@ -26,14 +44,10 @@ def load_model(
     prefetch_ple: int = 8,
     evaluate: bool = False,
     direct_io: bool = False,
+    expert_pack: str | Path | None = None,
 ) -> tuple[Model, dict[str, Any]]:
     path = Path(path)
-    if not path.is_dir():
-        raise NotADirectoryError(path)
-    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
-    if not isinstance(config, dict):
-        raise ValueError("config.json must contain an object")
-    args = ModelArgs.from_dict(config)
+    args, config = _config(path)
     index = SafeTensorIndex(path, workers=io_workers, direct=direct_io)
     experts = None
     ple = None
@@ -64,6 +78,7 @@ def load_model(
             bits,
             cache_policy,
             prefetch_experts,
+            expert_pack=Path(expert_pack) if expert_pack is not None else None,
         )
         ple = PLEStore(
             index,
@@ -116,6 +131,7 @@ def load_model(
                 info.nbytes for name, info in index.tensors.items() if _is_streamed(name)
             ),
             "indexed_tensors": len(index.tensors),
+            "packed_experts": expert_pack is not None,
         }
         return model, config
     except BaseException:

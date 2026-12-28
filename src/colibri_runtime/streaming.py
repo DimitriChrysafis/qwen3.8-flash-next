@@ -7,6 +7,7 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from operator import index as to_index
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
@@ -14,7 +15,8 @@ import mlx.nn as nn
 import numpy as np
 
 from .expert_cache import ExpertCache
-from .storage import MLX_DTYPES, NUMPY_DTYPES, SafeTensorIndex, Segment
+from .expert_pack import ExpertLayout
+from .storage import MLX_DTYPES, NUMPY_DTYPES, SafeTensorIndex
 
 ExpertKey = tuple[int, int]
 
@@ -50,31 +52,64 @@ def mix_experts(outputs: mx.array, weights: mx.array, shared: mx.array) -> mx.ar
 class ExpertSlab:
     def __init__(
         self,
-        index: SafeTensorIndex,
-        num_layers: int,
+        layout: ExpertLayout,
         slots: int,
         group_size: int,
         bits: int,
+        expert_pack: Path | None,
     ) -> None:
-        self.index = index
+        self.index = layout.index
         self.slots = slots
         self.group_size = group_size
         self.bits = bits
         self._inner: dict[str, mx.array] = {}
         self._outer: dict[str, mx.array] = {}
+        if expert_pack is None:
+            self.pool = self._tensor_pool(layout)
+        else:
+            self.pool = self._packed_pool(layout, expert_pack)
+        self._compiled_mix = mx.compile(self._mix)
+
+    def _packed_pool(self, layout: ExpertLayout, path: Path):
+        groups = layout.packed_groups(path)
+        raw = mx.zeros((self.slots, layout.row_bytes), dtype=mx.uint8)
+        mx.eval(raw)
+        end = 0
+        for (proj, suffix), part in layout.layers[0].items():
+            start, end = end, end + part.row_bytes
+            if proj == "up":
+                continue
+            width = np.dtype(NUMPY_DTYPES[part.dtype]).itemsize
+            data = raw.view(MLX_DTYPES[part.dtype])
+            if proj == "gate":
+                stride = layout.sizes[0] // width
+                data = data[:, : 2 * stride].reshape(self.slots, 2, stride)
+                target = self._inner
+            else:
+                target = self._outer
+            fields = data[..., start // width : end // width]
+            target[suffix] = fields.reshape(*data.shape[:-1], *part.shape[1:])
+        mx.eval(self._inner, self._outer)
+        for view in (*self._inner.values(), *self._outer.values()):
+            first = view[(0,) * (view.ndim - 2)]
+            if not np.shares_memory(np.frombuffer(first, np.uint8, count=1), np.asarray(raw)):
+                raise RuntimeError("MLX copied a packed expert view")
+        return self.index.open_pool([raw], groups)
+
+    def _tensor_pool(self, layout: ExpertLayout):
         buffers: list[mx.array] = []
-        groups: list[list[Segment]] = [[] for _ in range(num_layers)]
+        groups = [[] for _ in layout.layers]
         for suffix in ("weight", "scales", "biases"):
             for projections, tensors in ((("gate", "up"), self._inner), (("down",), self._outer)):
-                info = index.tensors.get(expert_tensor(0, projections[0], suffix))
+                info = layout.layers[0].get((projections[0], suffix))
                 if info is None:
                     continue
-                shape = (slots * len(projections), *info.shape[1:])
+                shape = (self.slots * len(projections), *info.shape[1:])
                 tensors[suffix] = mx.zeros(shape, dtype=MLX_DTYPES[info.dtype])
-                for layer, group in enumerate(groups):
+                for layer, group in zip(layout.layers, groups, strict=True):
                     group.extend(
-                        index.segment(
-                            expert_tensor(layer, projection, suffix),
+                        self.index.segment(
+                            layer[projection, suffix].name,
                             len(buffers),
                             position * info.row_bytes,
                             len(projections) * info.row_bytes,
@@ -83,8 +118,7 @@ class ExpertSlab:
                     )
                 buffers.append(tensors[suffix])
         mx.eval(buffers)
-        self.pool = index.open_pool(buffers, groups)
-        self._compiled_mix = mx.compile(self._mix)
+        return self.index.open_pool(buffers, groups)
 
     def _linear(self, x: mx.array, tensors: dict[str, mx.array], ids: mx.array) -> mx.array:
         if "scales" not in tensors:
@@ -198,10 +232,6 @@ class RouteLookahead:
         return out - out.mean(-1, keepdims=True)
 
 
-def expert_tensor(layer: int, projection: str, suffix: str) -> str:
-    return f"model.layers.{layer}.mlp.switch_mlp.{projection}_proj.{suffix}"
-
-
 class ExpertStore:
     def __init__(
         self,
@@ -214,6 +244,7 @@ class ExpertStore:
         policy: str = "decay",
         prefetch: int = 6,
         pinned: Iterable[tuple[int, int]] = (),
+        expert_pack: Path | None = None,
     ) -> None:
         if budget_bytes < 1:
             raise ValueError("budget_bytes must be positive")
@@ -240,11 +271,12 @@ class ExpertStore:
         self._clock = [0] * num_layers
         self._pinned = {self._validate_key(layer, expert) for layer, expert in pinned}
         self._closed = False
-        self._expert_bytes = self._detect_layout()
+        layout = ExpertLayout(index, num_layers, num_experts)
+        self._expert_bytes = layout.row_bytes
         slots = min(budget_bytes // self._expert_bytes, num_layers * num_experts)
         if slots < 1:
             raise ValueError("budget_bytes must hold at least one expert")
-        self.slab = ExpertSlab(index, num_layers, slots, group_size, bits)
+        self.slab = ExpertSlab(layout, slots, group_size, bits, expert_pack)
         self._free = list(range(slots - 1, -1, -1))
         self._fresh: set[ExpertKey] = set()
         self._needed: set[ExpertKey] = set()
@@ -253,47 +285,6 @@ class ExpertStore:
         self.build_early = False
         self._unread: list[tuple[int, list[int]]] = []
         self._max_speculative = min(slots, max(index.workers * 2, self.prefetch_count * num_layers))
-
-    def _detect_layout(self) -> int:
-        def row(name: str) -> tuple[str, tuple[int, ...]] | None:
-            info = self.index.tensors.get(name)
-            if info is None:
-                return None
-            if not info.shape or info.shape[0] != self.num_experts:
-                count = info.shape[0] if info.shape else 0
-                raise ValueError(f"expert count {count} != config {self.num_experts} for {name}")
-            return info.dtype, info.shape[1:]
-
-        first = None
-        for layer in range(self.num_layers):
-            layout = {
-                (projection, suffix): row(expert_tensor(layer, projection, suffix))
-                for projection in ("gate", "up", "down")
-                for suffix in ("weight", "scales", "biases")
-            }
-            for projection in ("gate", "up", "down"):
-                if layout[projection, "weight"] is None:
-                    raise KeyError(
-                        f"streamed expert tensor missing: "
-                        f"{expert_tensor(layer, projection, 'weight')}"
-                    )
-                if layout[projection, "biases"] and not layout[projection, "scales"]:
-                    raise ValueError(
-                        f"expert biases require scales for layer {layer}, {projection}"
-                    )
-            if any(layout["gate", s] != layout["up", s] for s in ("weight", "scales", "biases")):
-                raise ValueError(f"gate and up experts differ in layout for layer {layer}")
-            first = first or layout
-            if layout != first:
-                raise ValueError(f"expert layout of layer {layer} differs from layer 0")
-        nbytes = sum(
-            self.index.tensors[expert_tensor(0, *key)].row_bytes
-            for key, value in first.items()
-            if value is not None
-        )
-        if nbytes < 1:
-            raise ValueError("expert tensors must contain at least one byte per expert")
-        return nbytes
 
     def _validate_key(self, layer: int, expert: int) -> ExpertKey:
         if isinstance(layer, bool) or isinstance(expert, bool):

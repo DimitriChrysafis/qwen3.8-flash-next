@@ -11,7 +11,7 @@ from typing import Any
 import mlx.core as mx
 
 from .generation import MemorySampler, generate_tokens, metrics
-from .load import load
+from .load import load, pack_experts
 from .prompt_state import PromptState
 
 
@@ -118,6 +118,7 @@ def add_runtime_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--io-workers", type=_positive_int, default=12)
     parser.add_argument("--direct-io", action="store_true", help="bypass the macOS file cache")
+    parser.add_argument("--expert-pack", type=Path, help="read experts from a pack-experts file")
     parser.add_argument("--expert-prefetch", type=_nonnegative_int, default=6)
     parser.add_argument("--ple-prefetch", type=_nonnegative_int, default=8)
 
@@ -127,6 +128,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", required=True)
     add_runtime_options(parser)
     sub = parser.add_subparsers(dest="command", required=True)
+    pack = sub.add_parser("pack-experts", help="store each expert contiguously for one read")
+    pack.add_argument("--output", type=Path, required=True, help="new .experts file")
+    pack.add_argument("--verify", action="store_true", help="read back and compare all bytes")
     gen = sub.add_parser("generate")
     gen.set_defaults(runs=1)
     gen.add_argument("--prompt", required=True)
@@ -160,6 +164,10 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "pack-experts":
+        size = pack_experts(args.model, args.output, verify=args.verify)
+        print(json.dumps({"expert_pack": str(args.output), "bytes": size}))
+        return 0
     mx.set_cache_limit(_bytes_gib(args.mlx_cache_gib))
     mx.set_memory_limit(_bytes_gib(args.mlx_memory_gib))
     mx.reset_peak_memory()
@@ -174,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
             cache_policy=args.cache_policy,
             io_workers=args.io_workers,
             direct_io=args.direct_io,
+            expert_pack=args.expert_pack,
             prefetch_experts=args.expert_prefetch,
             prefetch_ple=args.ple_prefetch,
         )
