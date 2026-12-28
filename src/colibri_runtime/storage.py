@@ -12,6 +12,7 @@ import time
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ import mlx.core as mx
 import numpy as np
 
 try:
-    from . import _rowio
+    _rowio = import_module("._rowio", __package__)
 except ModuleNotFoundError as error:
     if error.name != f"{__package__}._rowio":
         raise
@@ -102,31 +103,46 @@ class RowPool:
     def load(
         self, group: int, rows: Sequence[int], slots: Sequence[int], speculative: bool = False
     ) -> Future:
+        if not 0 <= group < len(self._groups):
+            raise IndexError("group out of range")
+        placements = sorted(zip(rows, slots, strict=True))
+        buffers = self._views
+        if not buffers:
+            raise RuntimeError("pool is closed")
+        if not placements:
+            raise ValueError("rows and slots must be nonempty")
         jobs = []
         for fd, base, row_bytes, total, buffer, dest, stride in self._groups[group]:
             previous = None
-            for row, slot in sorted(zip(rows, slots, strict=True)):
+            for row, slot in placements:
                 start = dest + slot * stride
-                view = self._views[buffer][start : start + row_bytes]
-                if not 0 <= row < total or len(view) != row_bytes:
+                view = buffers[buffer][start : start + row_bytes]
+                if not 0 <= row < total or slot < 0 or len(view) != row_bytes:
                     raise IndexError("row or slot out of range")
-                if previous is not None and row == previous + 1:
-                    jobs[-1][2].append(view)
-                else:
-                    jobs.append((fd, base + row * row_bytes, [view]))
+                if previous is None or row != previous + 1 or len(jobs[-1][2]) >= 64:
+                    jobs.append((fd, base + row * row_bytes, []))
+                jobs[-1][2].append(view)
                 previous = row
         return self._executor.submit(self._read, jobs)
 
     def _read(self, jobs: list[tuple[int, int, list[np.ndarray]]]) -> None:
         for fd, offset, views in jobs:
-            started = time.perf_counter()
-            expected = sum(len(view) for view in views)
-            if os.preadv(fd, views, offset) != expected:
-                raise OSError(f"short pread at offset {offset}")
-            with self._lock:
-                self._calls += 1
-                self._bytes += expected
-                self._seconds += time.perf_counter() - started
+            remaining = len(views) * len(views[0])
+            while remaining:
+                started = time.perf_counter()
+                size = os.preadv(fd, views, offset)
+                if not size:
+                    raise OSError(f"short pread at offset {offset}")
+                with self._lock:
+                    self._calls += 1
+                    self._bytes += size
+                    self._seconds += time.perf_counter() - started
+                remaining -= size
+                if remaining:
+                    offset += size
+                    while size >= len(views[0]):
+                        size -= len(views.pop(0))
+                    views[0] = views[0][size:]
 
     def stats(self) -> tuple[int, int, float]:
         with self._lock:
@@ -134,6 +150,7 @@ class RowPool:
 
     def close(self) -> None:
         self._executor.shutdown(wait=True, cancel_futures=True)
+        self._views = []
 
 
 def _open(path: Path, direct: bool) -> int:

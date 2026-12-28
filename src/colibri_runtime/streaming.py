@@ -166,6 +166,9 @@ class RouteLookahead:
         scores = raw + self._bias[layer]
         count = min(count, scores.shape[1])
         best = np.argpartition(-scores, count - 1, axis=-1)[:, :count]
+        if len(best) == 1:
+            chosen = best[0]
+            return chosen[np.lexsort((chosen, -scores[0, chosen]))].tolist()
         votes = np.bincount(best.reshape(-1))
         chosen = np.flatnonzero(votes)
         order = np.lexsort((-scores[:, chosen].max(0), -votes[chosen]))
@@ -298,10 +301,13 @@ class ExpertStore:
             raise RuntimeError("expert store is closed")
 
     def _take_slots(self, count: int, prefetch: bool) -> list[int]:
+        if not count:
+            return []
         if len(self._free) < count and self._draining:
             self._drain()
         slots = [self._free.pop() for _ in range(min(count, len(self._free)))]
-        slots += self._evict(count - len(slots), self._needed | self._busy)
+        if len(slots) < count:
+            slots += self._evict(count - len(slots), self._needed | self._busy)
         if len(slots) < count and self._busy and not prefetch:
             self.fence()
             slots += self._evict(count - len(slots), self._needed)
@@ -309,7 +315,8 @@ class ExpertStore:
 
     def _evict(self, count: int, keep: set[ExpertKey]) -> list[int]:
         slots = []
-        for key, value in self.cache.evict(count, keep) if count > 0 else ():
+        for key, value in self.cache.evict(count, keep):
+            self._fresh.discard(key)
             if key in self._prefetched_ready:
                 self._prefetched_ready.discard(key)
                 self.stats.prefetch_wasted += 1
@@ -376,17 +383,32 @@ class ExpertStore:
     ) -> dict[ExpertKey, ExpertLoad]:
         self._ensure_open()
         keys = dict.fromkeys(self._validate_key(layer, expert) for expert in experts)
+        return self._request_keys(layer, keys, prefetch)
+
+    def _request_keys(
+        self, layer: int, keys: Iterable[ExpertKey], prefetch: bool
+    ) -> dict[ExpertKey, ExpertLoad]:
         missing = [k for k in keys if k not in self._futures and self.cache.peek(k) is None]
         if prefetch:
             missing = missing[: max(0, self._max_speculative - len(self._future_prefetch))]
-        placed = list(zip(missing, self._take_slots(len(missing), prefetch), strict=False))
+        if not missing:
+            return {}
+        slots = self._take_slots(len(missing), prefetch)
         started: dict[ExpertKey, ExpertLoad] = {}
         size = 1 if prefetch else LOAD_CHUNK
-        for start in range(0, len(placed), size):
-            chunk = dict(placed[start : start + size])
-            rows = [expert for _, expert in chunk]
-            ticket = self.slab.pool.load(layer, rows, list(chunk.values()), prefetch)
-            started.update(dict.fromkeys(chunk, ExpertLoad(ticket, chunk, prefetch)))
+        try:
+            for start in range(0, len(slots), size):
+                batch = slots[start : start + size]
+                chunk = dict(zip(missing[start : start + len(batch)], batch, strict=True))
+                rows = [expert for _, expert in chunk]
+                ticket = self.slab.pool.load(layer, rows, batch, prefetch)
+                started.update(dict.fromkeys(chunk, ExpertLoad(ticket, chunk, prefetch)))
+        except BaseException:
+            for load in {id(load): load for load in started.values()}.values():
+                with contextlib.suppress(Exception):
+                    load.result()
+            self._free.extend(slots)
+            raise
         self._futures.update(started)
         if prefetch:
             self._future_prefetch.update(started)
@@ -396,15 +418,14 @@ class ExpertStore:
     def request(self, layer: int, expert: int, prefetch: bool = False) -> ExpertLoad | None:
         self._ensure_open()
         key = self._validate_key(layer, expert)
-        return self._futures.get(key) or self.request_many(layer, [expert], prefetch).get(key)
+        return self._futures.get(key) or self._request_keys(layer, [key], prefetch).get(key)
 
     def prepare(self, layer: int, experts: Iterable[int]) -> None:
         self._ensure_open()
-        experts = list(dict.fromkeys(experts))
         self._needed = {self._validate_key(layer, expert) for expert in experts}
         self._cancel_stale(layer)
         self._harvest_prefetches()
-        self.request_many(layer, sorted(experts))
+        self._request_keys(layer, sorted(self._needed), False)
 
     def _finish(self, load: ExpertLoad) -> None:
         started = time.perf_counter()
@@ -424,7 +445,10 @@ class ExpertStore:
                 continue
             value = ExpertSlice(self.slab, slot, self._expert_bytes)
             self.cache.put(key, value, value.nbytes, pin=key in self._pinned)
-            self._rank(key, float(self._heat[key]))
+            if self.cache.policy == "decay":
+                self.cache.rescore(key, float(self._heat[key]))
+            elif self.cache.policy == "adaptive":
+                self.cache.mark_hot(key, self._routes[key] >= HOT_ROUTES)
             if load.prefetch:
                 self._future_prefetch.discard(key)
                 self._prefetched_ready.add(key)
@@ -492,28 +516,26 @@ class ExpertStore:
         if routes.min() < 0 or routes.max() >= self.num_experts:
             raise IndexError(f"expert outside [0, {self.num_experts})")
         tokens, width = routes.shape
+        flat = routes.reshape(-1)
+        counts = np.bincount(flat, minlength=self.num_experts)
+        self._routes[layer] += counts
+        if self.cache.policy == "adaptive":
+            for expert in np.flatnonzero(counts).tolist():
+                self.cache.mark_hot((layer, expert), self._routes[layer, expert] >= HOT_ROUTES)
+        if self.cache.policy != "decay":
+            return
         self._clock[layer] += tokens
-        now = self._clock[layer] * DECAY_BITS
         if tokens == 1:
-            selected = routes[0]
-            np.add.at(self._routes[layer], selected, 1)
+            weights = counts
         else:
-            flat = routes.reshape(-1)
-            self._routes[layer] += np.bincount(flat, minlength=self.num_experts)
             age = np.repeat(np.arange(tokens - 1, -1, -1), width)
-            weights = np.bincount(flat, np.exp2(-DECAY_BITS * age), minlength=self.num_experts)
-            selected = np.flatnonzero(weights)
-            now = now + np.log2(weights[selected])
+            weights = np.bincount(flat, np.exp2(-DECAY_BITS * age))
+        selected = np.flatnonzero(weights)
+        now = self._clock[layer] * DECAY_BITS + np.log2(weights[selected])
         heat = np.logaddexp2(self._heat[layer, selected], now)
         self._heat[layer, selected] = heat
         for expert, score in zip(selected.tolist(), heat.tolist(), strict=True):
-            self._rank((layer, expert), score)
-
-    def _rank(self, key: ExpertKey, score: float) -> None:
-        if self.cache.policy == "decay":
-            self.cache.rescore(key, score)
-        elif self.cache.policy == "adaptive":
-            self.cache.mark_hot(key, self._routes[key] >= HOT_ROUTES)
+            self.cache.rescore((layer, expert), score)
 
     def prefetch_predictions(self, layer: int, selected: Iterable[int]) -> None:
         self._ensure_open()
@@ -627,7 +649,7 @@ class PLEStore:
                 [index.segment(self._name(shard, suffix), i) for i, suffix in enumerate(suffixes)]
                 for shard in range(n_shards)
             ],
-            PLE_WORKERS,
+            min(PLE_WORKERS, self.capacity * len(suffixes)),
         )
         self._slots: OrderedDict[int, int] = OrderedDict()
         self._free: list[int] = []
@@ -672,29 +694,40 @@ class PLEStore:
         for shard, members in shards.items():
             slots = [self._take_slot() for _ in members]
             base = shard * self.rows_per_shard
-            ticket = self._pool.load(shard, [row - base for row in members], slots)
+            try:
+                ticket = self._pool.load(shard, [row - base for row in members], slots)
+            except BaseException:
+                self._free.extend(slots)
+                raise
+            self.stats.loads += len(members)
+            self.stats.loaded_bytes += len(members) * self._row_bytes
+            if prefetch:
+                self._misses += len(members)
+                self.stats.prefetch_submitted += len(members)
             for row, slot in zip(members, slots, strict=True):
                 self._slots[row] = slot
                 self._loading[row] = ticket, prefetch
-        self.stats.loads += len(rows)
-        self.stats.loaded_bytes += len(rows) * self._row_bytes
 
     def _finish(self, rows: list[int]) -> list[int]:
         started = time.perf_counter()
-        error = None
+        previous = None
         for row in rows:
-            ticket, prefetched = self._loading.pop(row, (None, False))
+            ticket, prefetched = self._loading.get(row, (None, False))
             if ticket is None:
                 continue
-            try:
-                ticket.result()
-            except Exception as failure:
-                error = failure
-                self._free.append(self._slots.pop(row))
+            if ticket is not previous:
+                try:
+                    ticket.result()
+                except Exception:
+                    failed = [r for r, (t, _) in self._loading.items() if t is ticket]
+                    for sibling in failed:
+                        del self._loading[sibling]
+                        self._free.append(self._slots.pop(sibling))
+                    raise
+                previous = ticket
+            del self._loading[row]
             self.stats.prefetch_hits += prefetched
         self.stats.wait_seconds += time.perf_counter() - started
-        if error is not None:
-            raise error
         return [self._slots[row] for row in rows]
 
     def prefetch_rows(self, gids: mx.array | np.ndarray) -> None:
@@ -708,8 +741,6 @@ class PLEStore:
         missing = [row for row in rows if row not in self._slots]
         missing = missing[: self.capacity - len(self._loading)]
         self._load(missing, True)
-        self._misses += len(missing)
-        self.stats.prefetch_submitted += len(missing)
 
     def get_rows(self, gids: mx.array | np.ndarray) -> mx.array:
         self._ensure_open()
@@ -763,6 +794,7 @@ class PLEStore:
         if self._closed:
             return
         self._closed = True
+        self._pool.close()
         self.stats.prefetch_wasted += len(self._loading)
         self._loading.clear()
 

@@ -67,6 +67,7 @@ class ExpertCache:
         self._over_fair: set[Hashable] = set()
         self._global_heaps: _HeapPair = ([], [])
         self._part_heaps: dict[Hashable, _HeapPair] = {}
+        self._part_heap_len = 0
         self._seq = 0
         self._pinned_count = 0
         self._hot_count = 0
@@ -89,45 +90,52 @@ class ExpertCache:
             entry.nbytes if entry.nbytes > 0 else 1
         )
 
+    def _heap_item(self, key: Hashable, entry: _Entry) -> _HeapItem:
+        return (self._score(entry), entry.touched, entry.seq, key, entry.version)
+
+    def _partition_pair(self, part: Hashable) -> _HeapPair:
+        pheaps = self._part_heaps.get(part)
+        if pheaps is None:
+            pheaps = ([], [])
+            self._part_heaps[part] = pheaps
+        return pheaps
+
     def _push_heaps(self, key: Hashable, entry: _Entry) -> None:
         if entry.pinned:
             return
         hot_idx = 1 if entry.hot else 0
-        item = (self._score(entry), entry.touched, entry.seq, key, entry.version)
+        item = self._heap_item(key, entry)
         gheap = self._global_heaps[hot_idx]
         heapq.heappush(gheap, item)
         if self._fair_bytes is not None:
-            part = self._partition(key)
-            pheaps = self._part_heaps.get(part)
-            if pheaps is None:
-                pheaps = ([], [])
-                self._part_heaps[part] = pheaps
-            heapq.heappush(pheaps[hot_idx], item)
+            heapq.heappush(self._partition_pair(self._partition(key))[hot_idx], item)
+            self._part_heap_len += 1
 
     def _compact_if_bloated(self) -> None:
         live = len(self._items) - self._pinned_count
         limit = max(256, live * 4)
-        if len(self._global_heaps[0]) + len(self._global_heaps[1]) <= limit:
+        if (
+            len(self._global_heaps[0]) + len(self._global_heaps[1]) <= limit
+            and self._part_heap_len <= limit
+            and len(self._part_heaps) <= limit
+        ):
             return
-        g0: list[tuple[float, float, int, Hashable, int]] = []
-        g1: list[tuple[float, float, int, Hashable, int]] = []
+        g0: list[_HeapItem] = []
+        g1: list[_HeapItem] = []
         if self._fair_bytes is not None:
             self._part_heaps.clear()
+            self._part_heap_len = 0
         for key, entry in self._items.items():
             if entry.pinned:
                 continue
-            item = (self._score(entry), entry.touched, entry.seq, key, entry.version)
+            item = self._heap_item(key, entry)
             if entry.hot:
                 g1.append(item)
             else:
                 g0.append(item)
             if self._fair_bytes is not None:
-                part = self._partition(key)
-                pheaps = self._part_heaps.get(part)
-                if pheaps is None:
-                    pheaps = ([], [])
-                    self._part_heaps[part] = pheaps
-                pheaps[1 if entry.hot else 0].append(item)
+                self._partition_pair(self._partition(key))[1 if entry.hot else 0].append(item)
+                self._part_heap_len += 1
         heapq.heapify(g0)
         heapq.heapify(g1)
         self._global_heaps = (g0, g1)
@@ -137,8 +145,11 @@ class ExpertCache:
                 heapq.heapify(p1)
 
     def _peek_valid(
-        self, heap: list[tuple[float, float, int, Hashable, int]], want_hot: bool
-    ) -> tuple[float, float, int, Hashable, int] | None:
+        self,
+        heap: list[_HeapItem],
+        want_hot: bool,
+        partition: bool = False,
+    ) -> _HeapItem | None:
         items = self._items
         while heap:
             top = heap[0]
@@ -149,8 +160,14 @@ class ExpertCache:
                 and entry.hot is want_hot
                 and entry.version == top[4]
             ):
+                # A hit or score increase leaves a lower bound until this entry reaches the root.
+                if entry.seq != top[2] or (self.policy == "decay" and entry.score > top[0]):
+                    heapq.heapreplace(heap, self._heap_item(top[3], entry))
+                    continue
                 return top
             heapq.heappop(heap)
+            if partition:
+                self._part_heap_len -= 1
         return None
 
     def get(self, key: Hashable, count_miss: bool = True) -> Any | None:
@@ -160,19 +177,12 @@ class ExpertCache:
                 if count_miss:
                     self.stats.misses += 1
                 return None
-            if self.policy == "decay":
-                entry.frequency += 1
-                self.stats.hits += 1
-                return entry.value
-            self._seq += 1
-            entry.frequency += 1
-            entry.touched = monotonic()
-            entry.seq = self._seq
-            entry.version = self._seq
             self.stats.hits += 1
-            if not entry.pinned:
-                self._push_heaps(key, entry)
-                self._compact_if_bloated()
+            if self.policy != "decay":
+                self._seq += 1
+                entry.frequency += 1
+                entry.touched = monotonic()
+                entry.seq = self._seq
             return entry.value
 
     def rescore(self, key: Hashable, score: float) -> bool:
@@ -180,8 +190,11 @@ class ExpertCache:
             entry = self._items.get(key)
             if entry is None:
                 return False
-            self._seq += 1
+            old = entry.score
             entry.score = score
+            if self.policy != "decay" or score >= old:
+                return True
+            self._seq += 1
             entry.version = self._seq
             if not entry.pinned:
                 self._push_heaps(key, entry)
@@ -222,7 +235,7 @@ class ExpertCache:
 
             if old is not None:
                 self._items.pop(key)
-                self._remove_entry_accounting(key, old)
+                self._account(key, old, -1)
                 pin = pin or old.pinned
                 hot = hot or old.hot
 
@@ -235,21 +248,13 @@ class ExpertCache:
                     self.stats.rejected += 1
                     return False
                 entry = self._items.pop(victim)
-                self._remove_entry_accounting(victim, entry)
+                self._account(victim, entry, -1)
                 evictions += 1
 
             self._seq += 1
             new_entry = _Entry(value, size, pin, hot, 1, monotonic(), self._seq, self._seq)
             self._items[key] = new_entry
-            self.stats.bytes += size
-            if pin:
-                self._pinned_count += 1
-            else:
-                self._unpinned_bytes += size
-            if hot:
-                self._hot_count += 1
-            self.stats.pinned = self._pinned_count
-            self._adjust_partition(key, size)
+            self._account(key, new_entry, 1)
             self.stats.evictions += evictions
             if self.stats.bytes > self.stats.peak_bytes:
                 self.stats.peak_bytes = self.stats.bytes
@@ -285,7 +290,6 @@ class ExpertCache:
                 self._unpinned_bytes += entry.nbytes
                 self.stats.pinned = self._pinned_count
                 self._push_heaps(key, entry)
-                self._evict_if_needed()
                 self._compact_if_bloated()
             return True
 
@@ -305,27 +309,25 @@ class ExpertCache:
                     self._compact_if_bloated()
             return True
 
-    def _remove_entry_accounting(self, key: Hashable, entry: _Entry) -> None:
-        self.stats.bytes -= entry.nbytes
+    def _account(self, key: Hashable, entry: _Entry, change: int) -> None:
+        delta = change * entry.nbytes
+        self.stats.bytes += delta
         if entry.pinned:
-            self._pinned_count -= 1
+            self._pinned_count += change
             self.stats.pinned = self._pinned_count
         else:
-            self._unpinned_bytes -= entry.nbytes
+            self._unpinned_bytes += delta
         if entry.hot:
-            self._hot_count -= 1
-        self._adjust_partition(key, -entry.nbytes)
-
-    def _over(self) -> bool:
-        return (self.max_items is not None and len(self._items) > self.max_items) or (
-            self.max_bytes is not None and self.stats.bytes > self.max_bytes
-        )
+            self._hot_count += change
+        self._adjust_partition(key, delta)
 
     @staticmethod
     def _partition(key: Hashable) -> Hashable | None:
         return key[0] if isinstance(key, tuple) and key else None
 
     def _adjust_partition(self, key: Hashable, delta: int) -> None:
+        if self.partitions is None:
+            return
         partition = self._partition(key)
         value = self._partition_usage.get(partition, 0) + delta
         if value:
@@ -339,9 +341,6 @@ class ExpertCache:
             else:
                 self._over_fair.discard(partition)
 
-    def _partition_bytes(self) -> dict[Hashable | None, int]:
-        return dict(self._partition_usage)
-
     def _victim(self) -> Hashable | None:
         if self._pinned_count >= len(self._items):
             return None
@@ -352,7 +351,7 @@ class ExpertCache:
                     pheaps = self._part_heaps.get(part)
                     if pheaps is None:
                         continue
-                    top = self._peek_valid(pheaps[hot_idx], want_hot)
+                    top = self._peek_valid(pheaps[hot_idx], want_hot, partition=True)
                     if top is None:
                         continue
                     if best is None or top[:3] < best[:3]:
@@ -375,21 +374,12 @@ class ExpertCache:
                     held.append(victim)
                     continue
                 entry = self._items.pop(victim)
-                self._remove_entry_accounting(victim, entry)
+                self._account(victim, entry, -1)
                 self.stats.evictions += 1
                 evicted.append((victim, entry.value))
             for key in held:
                 self.unpin(key)
             return evicted
-
-    def _evict_if_needed(self) -> None:
-        while self._over():
-            victim = self._victim()
-            if victim is None:
-                break
-            entry = self._items.pop(victim)
-            self._remove_entry_accounting(victim, entry)
-            self.stats.evictions += 1
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -404,6 +394,6 @@ class ExpertCache:
             )
             if self.partitions is not None:
                 out["partition_bytes"] = {
-                    str(key): value for key, value in self._partition_bytes().items()
+                    str(key): value for key, value in self._partition_usage.items()
                 }
             return out

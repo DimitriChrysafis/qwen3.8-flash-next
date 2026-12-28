@@ -427,12 +427,12 @@ static void drop_queue(job_queue *queue) {
 }
 
 static void pool_shutdown(pool_object *pool) {
-    if (!pool->ready) {
+    if (!pool->ready || pool->stopping) {
         return;
     }
-    Py_BEGIN_ALLOW_THREADS
     pthread_mutex_lock(&pool->lock);
     pool->stopping = 1;
+    Py_BEGIN_ALLOW_THREADS
     drop_queue(&pool->demand);
     drop_queue(&pool->speculative);
     pthread_cond_broadcast(&pool->work);
@@ -597,7 +597,7 @@ static int compare_placements(const void *left, const void *right) {
 }
 
 static placement *parse_placements(PyObject *rows_object, PyObject *slots_object,
-                                   Py_ssize_t *count) {
+                                   Py_ssize_t *count, placement *local, uint64_t *max_slot) {
     PyObject *rows = PySequence_Fast(rows_object, "rows must be a sequence");
     PyObject *slots = rows ? PySequence_Fast(slots_object, "slots must be a sequence") : NULL;
     placement *items = NULL;
@@ -605,66 +605,58 @@ static placement *parse_placements(PyObject *rows_object, PyObject *slots_object
         *count = PySequence_Fast_GET_SIZE(rows);
         if (*count == 0 || *count != PySequence_Fast_GET_SIZE(slots)) {
             PyErr_SetString(PyExc_ValueError, "rows and slots must be nonempty and match");
+        } else if (*count <= MAX_RUN) {
+            items = local;
         } else if ((items = PyMem_Malloc((size_t)*count * sizeof(*items))) == NULL) {
             PyErr_NoMemory();
         }
     }
+    int sorted = 1;
     for (Py_ssize_t i = 0; items != NULL && i < *count; ++i) {
         items[i].row = PyLong_AsUnsignedLongLong(PySequence_Fast_GET_ITEM(rows, i));
         items[i].slot = PyLong_AsUnsignedLongLong(PySequence_Fast_GET_ITEM(slots, i));
         if (PyErr_Occurred()) {
-            PyMem_Free(items);
+            if (items != local) {
+                PyMem_Free(items);
+            }
             items = NULL;
+            break;
+        }
+        if (items[i].slot > *max_slot) {
+            *max_slot = items[i].slot;
+        }
+        if (i && items[i].row < items[i - 1].row) {
+            sorted = 0;
         }
     }
     Py_XDECREF(rows);
     Py_XDECREF(slots);
-    if (items != NULL) {
+    if (items != NULL && !sorted) {
         qsort(items, (size_t)*count, sizeof(*items), compare_placements);
     }
     return items;
 }
 
-static PyObject *pool_load(pool_object *pool, PyObject *args) {
-    Py_ssize_t index;
-    PyObject *rows_object;
-    PyObject *slots_object;
-    int speculative = 0;
-    if (!PyArg_ParseTuple(args, "nOO|p", &index, &rows_object, &slots_object, &speculative)) {
-        return NULL;
-    }
-    if (index < 0 || index >= pool->group_count) {
-        PyErr_SetString(PyExc_IndexError, "group out of range");
-        return NULL;
-    }
-    if (pool->thread_count == 0) {
+static PyObject *pool_submit(pool_object *pool, group *layout, int speculative,
+                             const placement *items, Py_ssize_t count, uint64_t max_slot) {
+    if (pool->stopping) {
         PyErr_SetString(PyExc_RuntimeError, "pool is closed");
         return NULL;
     }
-    Py_ssize_t count = 0;
-    placement *items = parse_placements(rows_object, slots_object, &count);
-    if (items == NULL) {
-        return NULL;
-    }
-    group *layout = &pool->groups[index];
     for (Py_ssize_t s = 0; s < layout->count; ++s) {
         segment *part = &layout->items[s];
         uint64_t size = (uint64_t)pool->buffers[part->buffer].len;
-        for (Py_ssize_t i = 0; i < count; ++i) {
-            if (items[i].row >= part->rows || size < part->row_bytes ||
-                part->dest_base > size - part->row_bytes ||
-                items[i].slot > (size - part->row_bytes - part->dest_base) / part->dest_stride) {
-                PyMem_Free(items);
-                PyErr_SetString(PyExc_IndexError, "row or slot out of range");
-                return NULL;
-            }
+        if (items[count - 1].row >= part->rows || size < part->row_bytes ||
+            part->dest_base > size - part->row_bytes ||
+            max_slot > (size - part->row_bytes - part->dest_base) / part->dest_stride) {
+            PyErr_SetString(PyExc_IndexError, "row or slot out of range");
+            return NULL;
         }
     }
     ticket_state *state = calloc(1, sizeof(*state));
     ticket_object *ticket = state ? PyObject_New(ticket_object, &ticket_type) : NULL;
     if (ticket == NULL) {
         free(state);
-        PyMem_Free(items);
         return PyErr_Occurred() ? NULL : PyErr_NoMemory();
     }
     state->refs = 1;
@@ -705,7 +697,6 @@ static PyObject *pool_load(pool_object *pool, PyObject *args) {
             start = end;
         }
     }
-    PyMem_Free(items);
     if (failed) {
         drop_queue(&pending);
         Py_DECREF(ticket);
@@ -724,6 +715,32 @@ static PyObject *pool_load(pool_object *pool, PyObject *args) {
         pthread_mutex_unlock(&pool->lock);
     }
     return (PyObject *)ticket;
+}
+
+static PyObject *pool_load(pool_object *pool, PyObject *args) {
+    Py_ssize_t index;
+    PyObject *rows_object;
+    PyObject *slots_object;
+    int speculative = 0;
+    if (!PyArg_ParseTuple(args, "nOO|p", &index, &rows_object, &slots_object, &speculative)) {
+        return NULL;
+    }
+    if (index < 0 || index >= pool->group_count) {
+        PyErr_SetString(PyExc_IndexError, "group out of range");
+        return NULL;
+    }
+    placement local[MAX_RUN];
+    Py_ssize_t count = 0;
+    uint64_t max_slot = 0;
+    placement *items = parse_placements(rows_object, slots_object, &count, local, &max_slot);
+    if (items == NULL) {
+        return NULL;
+    }
+    PyObject *result = pool_submit(pool, &pool->groups[index], speculative, items, count, max_slot);
+    if (items != local) {
+        PyMem_Free(items);
+    }
+    return result;
 }
 
 static PyObject *pool_stats(pool_object *pool, PyObject *Py_UNUSED(ignored)) {
@@ -786,18 +803,21 @@ static void promote(pool_object *pool, ticket_state *state) {
 
 static PyObject *ticket_result(ticket_object *ticket, PyObject *Py_UNUSED(ignored)) {
     pool_object *pool = ticket->pool;
-    int error;
-    Py_BEGIN_ALLOW_THREADS
     pthread_mutex_lock(&pool->lock);
-    if (ticket->state->remaining > 0 && pool->speculative.head != NULL) {
-        promote(pool, ticket->state);
+    if (ticket->state->remaining > 0) {
+        Py_BEGIN_ALLOW_THREADS
+        if (pool->speculative.head != NULL) {
+            promote(pool, ticket->state);
+        }
+        while (ticket->state->remaining > 0) {
+            pthread_cond_wait(&pool->finished, &pool->lock);
+        }
+        pthread_mutex_unlock(&pool->lock);
+        Py_END_ALLOW_THREADS
+    } else {
+        pthread_mutex_unlock(&pool->lock);
     }
-    while (ticket->state->remaining > 0) {
-        pthread_cond_wait(&pool->finished, &pool->lock);
-    }
-    error = ticket->state->error;
-    pthread_mutex_unlock(&pool->lock);
-    Py_END_ALLOW_THREADS
+    int error = ticket->state->error;
     if (error) {
         errno = error;
         return PyErr_SetFromErrno(PyExc_OSError);

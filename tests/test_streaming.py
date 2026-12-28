@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
+from concurrent.futures import CancelledError, Future
+from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -220,84 +223,119 @@ def test_route_frequency_counts_token_assignments(tmp_path):
     index.close()
 
 
-def test_ple_only_requested_rows_dequant_and_local_prefetch(tmp_path):
-    _, ple = tiny_file(tmp_path)
-    index = SafeTensorIndex(tmp_path, workers=3)
+def ple_store(index, slots, prefetch=0):
     row_bytes = sum(
         index.tensors[f"model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.{s}"].row_bytes
         for s in ("weight", "scales", "biases")
     )
-    store = PLEStore(
+    return PLEStore(
         index,
-        row_bytes * 4,
+        row_bytes * slots,
         layer=0,
         n_shards=2,
         rows_per_shard=8,
         group_size=32,
         bits=4,
-        prefetch=8,
+        prefetch=prefetch,
     )
-    gids = mx.array([[1, 9, 1, 7]])
-    store.prefetch_rows(gids)
-    out = np.array(store.get_rows(gids))
-    expected = []
-    for gid in [1, 9, 1, 7]:
-        q, s, b = mx.quantize(mx.array(ple[gid : gid + 1]), group_size=32, bits=4)
-        expected.append(np.array(mx.dequantize(q, s, b, group_size=32, bits=4))[0])
-    np.testing.assert_allclose(out.reshape(4, 32), np.stack(expected), rtol=1e-5, atol=1e-5)
-    snap = store.snapshot()
-    assert snap["rows_requested"] == 4
-    assert snap["unique_rows"] == 3
-    assert snap["loaded_bytes"] == 3 * row_bytes
-    assert snap["prefetch_submitted"] == 3
-    assert snap["prefetch_hits"] == 3
-    assert snap["cache"]["bytes"] <= 4 * row_bytes
-    index.close()
+
+
+def expected_rows(ple, rows):
+    q, s, b = mx.quantize(mx.array(ple[rows]), group_size=32, bits=4)
+    return np.array(mx.dequantize(q, s, b, group_size=32, bits=4))
+
+
+def test_ple_only_requested_rows_dequant_and_local_prefetch(tmp_path):
+    _, ple = tiny_file(tmp_path)
+    with SafeTensorIndex(tmp_path) as index, ple_store(index, 4, prefetch=8) as store:
+        rows = [1, 9, 1, 7]
+        gids = mx.array([rows])
+        store.prefetch_rows(gids)
+        out = np.array(store.get_rows(gids))
+        np.testing.assert_allclose(out[0], expected_rows(ple, rows), rtol=1e-5, atol=1e-5)
+        snap = store.snapshot()
+        assert snap["rows_requested"] == 4
+        assert snap["unique_rows"] == 3
+        assert snap["loaded_bytes"] == 3 * store._row_bytes
+        assert snap["prefetch_submitted"] == 3
+        assert snap["prefetch_hits"] == 3
+        assert snap["cache"]["bytes"] <= 4 * store._row_bytes
+        store.close()
+        with pytest.raises(RuntimeError):
+            store._pool.load(0, [0], [0])
 
 
 def test_ple_reads_exactly_sixteen_required_rows(tmp_path):
     tiny_file(tmp_path)
-    index = SafeTensorIndex(tmp_path, workers=2)
-    row_bytes = sum(
-        index.tensors[f"model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.{s}"].row_bytes
-        for s in ("weight", "scales", "biases")
-    )
-    store = PLEStore(
-        index,
-        row_bytes * 8,
-        layer=0,
-        n_shards=2,
-        rows_per_shard=8,
-        group_size=32,
-        bits=4,
-        prefetch=0,
-    )
-    before = index.snapshot()["bytes_read"]
-    out = store.get_rows(mx.arange(16).reshape(1, 1, 16))
-    mx.eval(out)
-    assert out.shape == (1, 1, 16, 32)
-    assert index.snapshot()["bytes_read"] - before == 16 * row_bytes
-    assert store.snapshot()["unique_rows"] == 16
-    assert store.snapshot()["cache"]["bytes"] <= 8 * row_bytes
-    store.close()
-    index.close()
+    with SafeTensorIndex(tmp_path) as index, ple_store(index, 8) as store:
+        before = index.snapshot()["bytes_read"]
+        out = store.get_rows(mx.arange(16).reshape(1, 1, 16))
+        mx.eval(out)
+        assert out.shape == (1, 1, 16, 32)
+        assert index.snapshot()["bytes_read"] - before == 16 * store._row_bytes
+        assert store.snapshot()["unique_rows"] == 16
+        assert store.snapshot()["cache"]["bytes"] <= 8 * store._row_bytes
 
 
 def test_ple_keeps_cached_row_evicted_by_same_request(tmp_path):
     tiny_file(tmp_path)
-    with SafeTensorIndex(tmp_path) as index:
-        row_bytes = sum(
-            index.tensors[f"model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.{s}"].row_bytes
-            for s in ("weight", "scales", "biases")
-        )
-        with PLEStore(
-            index, row_bytes, layer=0, n_shards=2, rows_per_shard=8, group_size=32, bits=4
-        ) as store:
-            first = np.array(store.get_rows(mx.array([0])))
-            out = np.array(store.get_rows(mx.array([1, 0])))
-            np.testing.assert_array_equal(out[1], first[0])
-            assert store.snapshot()["loaded_bytes"] == 2 * row_bytes
-            assert store.snapshot()["cache"]["bytes"] <= row_bytes
+    with SafeTensorIndex(tmp_path) as index, ple_store(index, 1) as store:
+        first = np.array(store.get_rows(mx.array([0])))
+        out = np.array(store.get_rows(mx.array([1, 0])))
+        np.testing.assert_array_equal(out[1], first[0])
+        assert store.snapshot()["loaded_bytes"] == 2 * store._row_bytes
+        assert store.snapshot()["cache"]["bytes"] <= store._row_bytes
+
+
+def fail_second_submission(pool):
+    def load(*args):
+        if load.called:
+            raise IndexError("submission failed")
+        load.called = True
+        return pool.load(*args)
+
+    load.called = False
+    return SimpleNamespace(load=load)
+
+
+def test_ple_retry_after_partial_submission(tmp_path, monkeypatch):
+    _, ple = tiny_file(tmp_path)
+    with SafeTensorIndex(tmp_path) as index, ple_store(index, 2) as store:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_pool", fail_second_submission(store._pool))
+            with pytest.raises(IndexError, match="submission failed"):
+                store.get_rows(mx.array([0, 9]))
+        assert store.snapshot()["loads"] == 1
+        out = np.array(store.get_rows(mx.array([0, 9])))
+        np.testing.assert_allclose(out, expected_rows(ple, [0, 9]), rtol=1e-5, atol=1e-5)
+        assert store.snapshot()["loads"] == 2
+
+
+def test_ple_read_failure_invalidates_entire_ticket(tmp_path, monkeypatch):
+    _, ple = tiny_file(tmp_path)
+    with SafeTensorIndex(tmp_path) as index, ple_store(index, 2, prefetch=2) as store:
+        ticket = Future()
+        ticket.set_exception(OSError("read failed"))
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_pool", SimpleNamespace(load=lambda *_: ticket))
+            store.prefetch_rows(mx.array([0, 1]))
+        with pytest.raises(OSError, match="read failed"):
+            store.get_rows(mx.array([0]))
+        assert store.snapshot()["inflight"] == store.snapshot()["prefetch_hits"] == 0
+        out = np.array(store.get_rows(mx.array([0, 1])))
+        np.testing.assert_allclose(out, expected_rows(ple, [0, 1]), rtol=1e-5, atol=1e-5)
+
+
+def test_expert_retry_after_partial_submission(tmp_path, monkeypatch):
+    tiny_file(tmp_path)
+    with expert_store(tmp_path, slots=4, prefetch=0) as store:
+        with monkeypatch.context() as patch:
+            patch.setattr(store.slab, "pool", fail_second_submission(store.slab.pool))
+            with pytest.raises(IndexError, match="submission failed"):
+                store.request_many(0, [0, 1, 2], prefetch=True)
+        assert store.snapshot()["inflight"] == 0
+        assert len({store.get(0, expert).slot for expert in range(4)}) == 4
+    store.index.close()
 
 
 def expert_store(path, slots, **kwargs):
@@ -319,6 +357,7 @@ def test_failed_expert_read_returns_its_slots(tmp_path):
     data = file.read_bytes()
     with open(file, "r+b") as handle:
         handle.truncate(16)
+    store.prepare(0, [1, 2])
     with pytest.raises(OSError):
         store.get(0, 1)
     file.write_bytes(data)
@@ -377,7 +416,7 @@ def test_decay_policy_evicts_the_stalest_expert(tmp_path):
 
 def test_decay_scores_do_not_depend_on_batching(tmp_path):
     tiny_file(tmp_path)
-    routes = np.array([[0, 1], [1, 2], [0, 2], [2, 3]])
+    routes = np.array([[0, 1], [1, 2], [0, 2], [2, 3], [1, 1]])
     heats = []
     for chunks in ([routes], [row[None] for row in routes]):
         store = expert_store(tmp_path, slots=4, prefetch=0)
@@ -413,7 +452,7 @@ def test_canceled_ticket_reports_dropped_reads(tmp_path):
         tickets = [pool.load(0, [3, 1], [0, 1], True) for _ in range(50)]
         canceled = tickets[-1].cancel()
         if canceled:
-            with pytest.raises(OSError):
+            with pytest.raises((OSError, CancelledError)):
                 tickets[-1].result()
         tickets[0].result()
         assert not tickets[0].cancel()
@@ -444,3 +483,68 @@ def test_finished_loads_are_served_together(tmp_path):
     assert batches == [[0, 1, 2], [3]]
     store.close()
     store.index.close()
+
+
+def test_fallback_row_pool_handles_short_reads_and_large_runs(tmp_path, monkeypatch):
+    path = tmp_path / "rows.bin"
+    data = np.arange(4096, dtype=np.uint16).reshape(2048, 2)
+    path.write_bytes(data.tobytes())
+    out = np.zeros_like(data)
+    real = os.preadv
+    calls = []
+
+    def partial(fd, views, offset):
+        calls.append((offset, len(views)))
+        if len(calls) == 1:
+            return real(fd, [views[0], views[1][:2]], offset)
+        return real(fd, views, offset)
+
+    monkeypatch.setattr(os, "preadv", partial)
+    with path.open("rb") as handle:
+        segment = (handle.fileno(), 0, 4, len(data), 0, 0, 4)
+        pool = storage.RowPool(1, [out], [[segment]])
+        try:
+            pool.load(0, range(len(data)), reversed(range(len(data)))).result()
+            np.testing.assert_array_equal(out, data[::-1])
+            assert calls[1][0] == 6
+            assert pool.stats()[:2] == (len(calls), data.nbytes)
+            with pytest.raises(ValueError):
+                pool.load(0, [], [])
+            with pytest.raises(IndexError):
+                pool.load(-1, [0], [0])
+        finally:
+            pool.close()
+
+
+def test_pool_sorts_large_scatter_and_rejects_work_during_close(tmp_path):
+    data = np.arange(130, dtype=np.int32)
+    out = np.empty_like(data)
+    path = tmp_path / "rows.bin"
+    path.write_bytes(data.tobytes())
+    with path.open("rb") as handle:
+        segment = (handle.fileno(), 0, 4, len(data), 0, 0, 4)
+        pool = getattr(storage._rowio, "Pool", storage.RowPool)(2, [out], [[segment]])
+        try:
+            rows = np.random.default_rng(5).permutation(data.size).tolist()
+            ticket = pool.load(0, rows, range(len(rows)))
+            ticket.result()
+            ticket.result()
+            np.testing.assert_array_equal(out, data[rows])
+            assert pool.stats()[:2] == (3, data.nbytes)
+            with pytest.raises(IndexError):
+                pool.load(0, [2, 0, 1], [0, 130, 1])
+
+            def rows_during_close():
+                pool.close()
+                yield 0
+
+            with pytest.raises(RuntimeError):
+                pool.load(0, rows_during_close(), [0])
+        finally:
+            pool.close()
+
+
+def test_lookahead_one_token_breaks_equal_scores_by_id():
+    lookahead = RouteLookahead(2, 6)
+    lookahead.propose(1, mx.array([[1.0, 3, 2, 3, 2, 0]]))
+    assert lookahead.take(1, 4) == [1, 3, 2, 4]

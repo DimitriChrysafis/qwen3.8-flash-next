@@ -82,6 +82,32 @@ def test_ngram_disk_cache(tmp_path) -> None:
         db.count()
 
 
+def test_balanced_churn_bounds_stale_partition_heaps():
+    cache = ExpertCache(max_bytes=4, policy="lru", partitions=2)
+    for i in range(600):
+        assert cache.put((i % 2, i), i)
+    total = sum(len(h) for pair in cache._part_heaps.values() for h in pair)
+    assert cache._part_heap_len == total <= 256
+    assert [value for _, value in cache.evict(4)] == list(range(596, 600))
+
+
+@pytest.mark.parametrize("policy", ["lru", "lfu", "adaptive", "decay"])
+def test_repeated_hits_keep_one_heap_record_per_expert(policy):
+    cache = ExpertCache(max_bytes=4, policy=policy, partitions=2)
+    for key in range(4):
+        cache.put((0, key), key)
+    for score in range(1, 1001):
+        assert cache.get((0, 0)) == 0
+        cache.rescore((0, 0), score)
+    assert len(cache._global_heaps[0]) == 4
+    assert cache.evict(1) == [((0, 1), 1)]
+    cache.pin((0, 0))
+    cache.unpin((0, 0))
+    cache.rescore((0, 0), -1)
+    expected = 0 if policy == "decay" else 2
+    assert cache.evict(1) == [((0, expected), expected)]
+
+
 def test_evict_returns_coldest_entries_and_skips_kept():
     cache = ExpertCache(max_bytes=5, policy="decay")
     for key, score in zip("abcde", (3, 1, 4, 2, 5), strict=True):
