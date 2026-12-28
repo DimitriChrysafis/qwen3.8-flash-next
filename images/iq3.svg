@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="314" height="162" viewBox="0 0 314 162" role="img" aria-labelledby="title desc">
+  <title id="title">IQ3_XXS decode · 200-token replies</title>
+  <desc id="desc">On a 32 GB M4 Mac mini, Strata with Metal decoded 10.0 tokens per second and llama.cpp on CPU decoded 4.1. Both are medians of five runs.</desc>
+  <style>
+    text { font: 14.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328 }
+    .title { font-size: 15px; font-weight: 600 }
+    .meta { fill: #59636e; font-size: 13px }
+    .value { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; text-anchor: end }
+    .track { fill: #eaeef2 }
+    .bar { fill: #73869b }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f0f6fc }
+      .meta { fill: #a1acb8 }
+      .track { fill: #262e38 }
+      .bar { fill: #8498b0 }
+    }
+  </style>
+  <text class="title" x="10" y="24">IQ3_XXS · 200-token reply</text>
+  <text class="meta" x="304" y="24" text-anchor="end">tokens/s</text>
+  <g transform="translate(10 54)">
+    <text>Strata</text>
+    <text class="meta" x="98">M4 · 32 GB · Metal</text>
+    <text class="value" x="294">10.0</text>
+    <rect class="track" y="10" width="294" height="8" rx="3"/>
+    <rect class="bar" y="10" width="294" height="8" rx="3"/>
+  </g>
+  <g transform="translate(10 104)">
+    <text>llama.cpp</text>
+    <text class="meta" x="98">M4 · 32 GB · CPU</text>
+    <text class="value" x="294">4.1</text>
+    <rect class="track" y="10" width="294" height="8" rx="3"/>
+    <rect class="bar" y="10" width="120.54" height="8" rx="3"/>
+  </g>
+  <text class="meta" x="10" y="145">0</text>
+  <text class="meta" x="157" y="145" text-anchor="middle">5</text>
+  <text class="meta" x="304" y="145" text-anchor="end">10</text>
+</svg>

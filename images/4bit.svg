@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="314" height="162" viewBox="0 0 314 162" role="img" aria-labelledby="title desc">
+  <title id="title">4-bit decode · 64-token replies</title>
+  <desc id="desc">An earlier build decoded 1.33 tokens per second on a 36 GB M3 Max. Slotstream 0.2.17 decoded 1.76 on a 16 GB M1.</desc>
+  <style>
+    text { font: 14.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328 }
+    .title { font-size: 15px; font-weight: 600 }
+    .meta { fill: #59636e; font-size: 13px }
+    .value { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; text-anchor: end }
+    .track { fill: #eaeef2 }
+    .bar { fill: #73869b }
+    .local { fill: #0969da }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f0f6fc }
+      .meta { fill: #a1acb8 }
+      .track { fill: #262e38 }
+      .bar { fill: #8498b0 }
+      .local { fill: #58a6ff }
+    }
+  </style>
+  <text class="title" x="10" y="24">4-bit · 64-token reply</text>
+  <text class="meta" x="304" y="24" text-anchor="end">tokens/s</text>
+  <g transform="translate(10 54)">
+    <text>This runtime</text>
+    <text class="meta" x="98">M3 Max · 36 GB</text>
+    <text class="value local" x="294">1.33</text>
+    <rect class="track" y="10" width="294" height="8" rx="3"/>
+    <rect class="local" y="10" width="39.102" height="8" rx="3"/>
+  </g>
+  <g transform="translate(10 104)">
+    <text>Slotstream</text>
+    <text class="meta" x="98">M1 · 16 GB</text>
+    <text class="value" x="294">1.76</text>
+    <rect class="track" y="10" width="294" height="8" rx="3"/>
+    <rect class="bar" y="10" width="51.744" height="8" rx="3"/>
+  </g>
+  <text class="meta" x="10" y="145">0</text>
+  <text class="meta" x="157" y="145" text-anchor="middle">5</text>
+  <text class="meta" x="304" y="145" text-anchor="end">10</text>
+</svg>
