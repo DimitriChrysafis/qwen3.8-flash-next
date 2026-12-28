@@ -40,6 +40,13 @@ typedef struct {
     int ple_layer; // 0-based
 } qcfg;
 
+static int dimension(const json_value *text, const char *key, int fallback) {
+    const json_value *v = json_obj_get(text, key);
+    if (!v) return fallback;
+    int64_t n = json_num_i64(v);
+    return n > 0 && n <= INT_MAX ? (int)n : 0;
+}
+
 static int load_cfg(qcfg *c, const char *dir, err_t *err) {
     memset(c, 0, sizeof(*c));
     char path[4096];
@@ -51,10 +58,19 @@ static int load_cfg(qcfg *c, const char *dir, err_t *err) {
     }
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (len < 1 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        err_set(err, "cannot read %s", path);
+        return -1;
+    }
     char *buf = xmalloc((size_t)len + 1);
     size_t got = fread(buf, 1, (size_t)len, f);
     fclose(f);
+    if (got != (size_t)len) {
+        free(buf);
+        err_set(err, "short read of %s", path);
+        return -1;
+    }
     buf[got] = 0;
     char jerr[256];
     json_value *root = json_parse(buf, got, jerr, sizeof(jerr));
@@ -70,48 +86,59 @@ static int load_cfg(qcfg *c, const char *dir, err_t *err) {
         json_free(root);
         return -1;
     }
-    c->hidden_size = (int)json_num_i64(json_obj_get(text, "hidden_size"));
-    c->num_layers = (int)json_num_i64(json_obj_get(text, "num_hidden_layers"));
-    c->num_attn_heads = (int)json_num_i64(json_obj_get(text, "num_attention_heads"));
-    c->num_kv_heads = (int)json_num_i64(json_obj_get(text, "num_key_value_heads"));
-    c->head_dim = (int)json_num_i64(json_obj_get(text, "head_dim"));
+    c->hidden_size = dimension(text, "hidden_size", 0);
+    c->num_layers = dimension(text, "num_hidden_layers", 0);
+    c->num_attn_heads = dimension(text, "num_attention_heads", 0);
+    c->num_kv_heads = dimension(text, "num_key_value_heads", 0);
+    c->head_dim = dimension(text, "head_dim", 0);
     c->vocab_size = json_num_i64(json_obj_get(text, "vocab_size"));
-    c->num_experts = (int)json_num_i64(json_obj_get(text, "num_experts"));
-    c->num_experts_per_tok = (int)json_num_i64(json_obj_get(text, "num_experts_per_tok"));
-    c->moe_intermediate_size = (int)json_num_i64(json_obj_get(text, "moe_intermediate_size"));
+    c->num_experts = dimension(text, "num_experts", 0);
+    c->num_experts_per_tok = dimension(text, "num_experts_per_tok", 0);
+    c->moe_intermediate_size = dimension(text, "moe_intermediate_size", 0);
     c->shared_expert_intermediate_size =
-        (int)json_num_i64(json_obj_get(text, "shared_expert_intermediate_size"));
-    c->linear_num_key_heads = (int)json_num_i64(json_obj_get(text, "linear_num_key_heads"));
-    c->linear_num_value_heads = (int)json_num_i64(json_obj_get(text, "linear_num_value_heads"));
-    c->linear_key_head_dim = (int)json_num_i64(json_obj_get(text, "linear_key_head_dim"));
-    c->linear_value_head_dim = (int)json_num_i64(json_obj_get(text, "linear_value_head_dim"));
-    c->linear_conv_kernel_dim = (int)json_num_i64(json_obj_get(text, "linear_conv_kernel_dim"));
-    c->hc_count = (int)json_num_i64(json_obj_get(text, "hc_count"));
-    c->hc_lowrank = (int)json_num_i64(json_obj_get(text, "hc_lowrank"));
-    c->indexer_n_heads = (int)json_num_i64(json_obj_get(text, "indexer_n_heads"));
-    c->indexer_kv_heads = (int)json_num_i64(json_obj_get(text, "indexer_kv_heads"));
-    c->indexer_head_dim = (int)json_num_i64(json_obj_get(text, "indexer_head_dim"));
-    c->indexer_budget = (int)json_num_i64(json_obj_get(text, "indexer_budget"));
-    c->indexer_compress_ratio = (int)json_num_i64(json_obj_get(text, "indexer_compress_ratio"));
-    c->ngram_size = (int)json_num_i64(json_obj_get(text, "ngram_size"));
-    c->heads_per_ngram = (int)json_num_i64(json_obj_get(text, "heads_per_ngram"));
-    c->split_ngram_parts = (int)json_num_i64(json_obj_get(text, "split_ngram_parts"));
-    c->ple_embed_dim = (int)json_num_i64(json_obj_get(text, "ple_embed_dim"));
-    c->ple_conv_kernel_size = (int)json_num_i64(json_obj_get(text, "ple_conv_kernel_size"));
-    c->eos_token_id = json_num_i64(json_obj_get(text, "eos_token_id"));
-    c->partial_rotary_factor = (float)json_num_f64(json_obj_get(text, "partial_rotary_factor"));
-    json_value *rp = json_obj_get(text, "rope_parameters");
-    c->rope_theta = rp ? (float)json_num_f64(json_obj_get(rp, "rope_theta")) : 10000000.0f;
-    if (rp) {
-        json_value *prf = json_obj_get(rp, "partial_rotary_factor");
-        if (prf) c->partial_rotary_factor = (float)json_num_f64(prf);
+        dimension(text, "shared_expert_intermediate_size", 0);
+    c->linear_num_key_heads = dimension(text, "linear_num_key_heads", 0);
+    c->linear_num_value_heads = dimension(text, "linear_num_value_heads", 0);
+    c->linear_key_head_dim = dimension(text, "linear_key_head_dim", 0);
+    c->linear_value_head_dim = dimension(text, "linear_value_head_dim", 0);
+    c->linear_conv_kernel_dim = dimension(text, "linear_conv_kernel_dim", 4);
+    c->hc_count = dimension(text, "hc_count", 0);
+    c->hc_lowrank = dimension(text, "hc_lowrank", 0);
+    c->indexer_n_heads = dimension(text, "indexer_n_heads", 0);
+    c->indexer_kv_heads = dimension(text, "indexer_kv_heads", 1);
+    c->indexer_head_dim = dimension(text, "indexer_head_dim", 0);
+    c->indexer_budget = dimension(text, "indexer_budget", 0);
+    c->indexer_compress_ratio = dimension(text, "indexer_compress_ratio", 0);
+    c->ngram_size = dimension(text, "ngram_size", 3);
+    c->heads_per_ngram = dimension(text, "heads_per_ngram", 0);
+    c->split_ngram_parts = dimension(text, "split_ngram_parts", 0);
+    c->ple_embed_dim = dimension(text, "ple_embed_dim", 0);
+    c->ple_conv_kernel_size = dimension(text, "ple_conv_kernel_size", 0);
+    json_value *eos = json_obj_get(text, "eos_token_id");
+    if (eos && eos->type == JSON_ARR && eos->u.arr.n) eos = eos->u.arr.items[0];
+    if (eos && eos->type != JSON_NUM) {
+        err_set(err, "config.json: invalid eos_token_id");
+        json_free(root);
+        return -1;
     }
-    if (c->partial_rotary_factor <= 0.0f || c->partial_rotary_factor > 1.0f) {
-        c->partial_rotary_factor = 1.0f;
+    c->eos_token_id = eos ? json_num_i64(eos) : 248044;
+    json_value *rp = json_obj_get(text, "rope_parameters");
+    json_value *theta = json_obj_get(rp, "rope_theta");
+    json_value *fraction = json_obj_get(rp, "partial_rotary_factor");
+    if (!theta) theta = json_obj_get(text, "rope_theta");
+    if (!fraction) fraction = json_obj_get(text, "partial_rotary_factor");
+    c->rope_theta = theta ? (float)json_num_f64(theta) : 10000000.0f;
+    c->partial_rotary_factor = fraction ? (float)json_num_f64(fraction) : 0.25f;
+    if (!(c->rope_theta > 0 && isfinite(c->rope_theta)) ||
+        !(c->partial_rotary_factor > 0 && c->partial_rotary_factor <= 1)) {
+        err_set(err, "config.json: invalid rotary embedding parameters");
+        json_free(root);
+        return -1;
     }
     json_value *lt = json_obj_get(text, "layer_types");
     int has_full = 0, has_linear = 0;
-    int interval = (int)json_num_i64(json_obj_get(text, "full_attention_interval"));
+    int interval = dimension(text, "full_attention_interval", 4);
+    if (lt && lt->type == JSON_ARR && !lt->u.arr.n) lt = NULL;
     if (c->num_layers < 1 || c->num_layers > QMODEL_MAX_LAYERS ||
         (lt && (lt->type != JSON_ARR || lt->u.arr.n != (size_t)c->num_layers)) ||
         (!lt && interval < 1)) {
@@ -141,7 +168,7 @@ static int load_cfg(qcfg *c, const char *dir, err_t *err) {
         json_free(root);
         return -1;
     }
-    c->ple_layer = ids ? (int)json_num_i64(ids->u.arr.items[0]) - 1 : 0;
+    c->ple_layer = ids ? (int)json_num_i64(ids->u.arr.items[0]) - 1 : 1;
     json_value *quant = json_obj_get(root, "quantization");
     json_value *bits = json_obj_get(quant, "bits");
     int qbits = bits ? (int)json_num_i64(bits) : 4;
@@ -161,7 +188,9 @@ static int load_cfg(qcfg *c, const char *dir, err_t *err) {
         err_set(err, "config.json: invalid PLE geometry");
         return -1;
     }
-    if (has_full && (c->num_kv_heads < 1 || c->num_attn_heads < 1 ||
+    int rotary = (int)(c->head_dim * (double)c->partial_rotary_factor);
+    if (has_full && (rotary < 2 || rotary % 2 || rotary > c->indexer_head_dim ||
+                     c->num_kv_heads < 1 || c->num_attn_heads < 1 ||
                      c->num_attn_heads % c->num_kv_heads || c->head_dim < 1 ||
                      c->indexer_n_heads < 1 || c->indexer_kv_heads != 1 ||
                      c->indexer_head_dim < 1 || c->indexer_budget < 1 ||

@@ -34,7 +34,7 @@ Runs share the cache. Compare the first run with later ones and check `run_count
 ```sh
 python -m pip install -e '.[dev]'
 python -m pytest -q
-make -C c test
+make -C c test parity
 ```
 
-The tests use tiny local fixtures. The optional Python parity test needs `.[validation]`. The [C port](c/) is experimental.
+The tests use tiny local fixtures. The `parity` target compares the experimental [C port](c/) with MLX. The optional Transformers comparison needs `.[validation]`.

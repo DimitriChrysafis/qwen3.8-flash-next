@@ -134,7 +134,8 @@ static void mmap_grow(merges_map *m) {
     m->nslots = ns;
 }
 
-static mslot *mmap_find(merges_map *m, uint32_t a, uint32_t b) {
+static const mslot *mmap_find(const merges_map *m, uint32_t a, uint32_t b) {
+    if (!m->nslots) return NULL;
     uint64_t key = ((uint64_t)a << 32) | b;
     size_t i = (size_t)fnv1a(&key, 8) & (m->nslots - 1);
     while (m->slots[i].used) {
@@ -366,18 +367,19 @@ static int js_skip_value(js *j) {
     return 1;
 }
 
-// scan forward for "key": and leave the cursor on the value. returns 0 when
-// not found (cursor state is then undefined).
-static int find_key(js *j, const char *key, size_t keylen) {
-    while (j->p < j->end) {
-        js_skip_ws(j);
-        if (j->end - j->p >= (long)keylen + 2 && j->p[0] == '"' &&
-            memcmp(j->p + 1, key, keylen) == 0 && j->p[keylen + 1] == '"') {
-            j->p += keylen + 2;
-            js_expect(j, ':');
-            return !j->failed;
+static int field(js object, const char *name, js *value) {
+    js_expect(&object, '{');
+    while (!object.failed && !js_peek(&object, '}')) {
+        uint8_t key[128];
+        long n = js_string_raw(&object, key, sizeof(key));
+        js_expect(&object, ':');
+        if (object.failed || n < 0) return 0;
+        if ((size_t)n == strlen(name) && !memcmp(key, name, n)) {
+            *value = object;
+            return 1;
         }
-        j->p++;
+        if (!js_skip_value(&object) || !js_peek(&object, ',')) return 0;
+        object.p++;
     }
     return 0;
 }
@@ -555,18 +557,13 @@ static size_t pretoken_end(const uint8_t *s, size_t len, size_t i) {
 #define MAX_TOK_BYTES 512
 
 struct tokenizer {
-    vocab_map vocab;
     merges_map merges;
-    vocab_map uni; // unicode form -> raw byte (for decode)
-    uint8_t **id_bytes; // id -> vocab-key bytes (unicode form or added token)
+    uint8_t **id_bytes;
     size_t *id_lens;
     size_t nvocab;
-    uint8_t byte_form[256][3];
-    uint8_t byte_form_len[256];
-    int32_t eos_id;
-    uint8_t **at_bytes;
-    size_t *at_lens;
+    int32_t byte_id[256], eos_id;
     int32_t *at_ids;
+    size_t first[256], *next;
     size_t at_n;
 };
 
@@ -622,12 +619,64 @@ static int parse_added_tokens(js *j, added_tokens *a) {
         }
         js_expect(j, '}');
         if (j->failed) return 0;
+        if (id > INT32_MAX) return 0;
         if (id >= 0 && cl >= 0) added_push(a, (int32_t)id, content, (size_t)cl);
         if (!js_peek(j, ',')) break;
         j->p++;
     }
     js_expect(j, ']');
     return !j->failed;
+}
+
+static int read_merges(js j, const vocab_map *vocab, merges_map *merges) {
+    js_expect(&j, '[');
+    int32_t rank = 0;
+    while (!j.failed && !js_peek(&j, ']')) {
+        uint8_t pair[2 * MAX_TOK_BYTES];
+        long split, len;
+        if (js_peek(&j, '[')) {
+            j.p++;
+            split = js_string_raw(&j, pair, MAX_TOK_BYTES);
+            js_expect(&j, ',');
+            if (j.failed || split <= 0) return 0;
+            long right = js_string_raw(&j, pair + split, MAX_TOK_BYTES);
+            js_expect(&j, ']');
+            if (j.failed || right <= 0) return 0;
+            len = split + right;
+        } else {
+            len = js_string_raw(&j, pair, sizeof(pair));
+            if (len < 0) return 0;
+            uint8_t *space = memchr(pair, ' ', (size_t)len);
+            if (!space || space == pair || space == pair + len - 1) return 0;
+            split = space - pair;
+            len--;
+            memmove(space, space + 1, (size_t)(len - split));
+        }
+        int32_t a = vmap_get(vocab, pair, (size_t)split);
+        int32_t b = vmap_get(vocab, pair + split, (size_t)(len - split));
+        int32_t merged = vmap_get(vocab, pair, (size_t)len);
+        if (a >= 0 && b >= 0 && merged >= 0) mmap_put(merges, a, b, rank, merged);
+        rank++;
+        if (!js_peek(&j, ',')) break;
+        j.p++;
+    }
+    js_expect(&j, ']');
+    return !j.failed;
+}
+
+static size_t decode_form(const vocab_map *uni, uint8_t *bytes, size_t len) {
+    size_t out = 0;
+    for (size_t i = 0; i < len;) {
+        size_t n = next_cp(bytes, len, i) - i;
+        int32_t raw = vmap_get(uni, bytes + i, n);
+        if (raw >= 0) bytes[out++] = (uint8_t)raw;
+        else {
+            memmove(bytes + out, bytes + i, n);
+            out += n;
+        }
+        i += n;
+    }
+    return out;
 }
 
 tokenizer *tokenizer_load(const char *dir) {
@@ -653,22 +702,16 @@ tokenizer *tokenizer_load(const char *dir) {
 
     tokenizer *t = xcalloc(1, sizeof(tokenizer));
     t->eos_id = -1;
-    byte_to_unicode(t->byte_form, t->byte_form_len);
-    for (int b = 0; b < 256; b++) {
-        vmap_put(&t->uni, t->byte_form[b], t->byte_form_len[b], b);
-    }
+    uint8_t form[256][3], flen[256];
+    byte_to_unicode(form, flen);
+    vocab_map vocab = {0}, uni = {0};
+    for (int b = 0; b < 256; b++) vmap_put(&uni, form[b], flen[b], b);
 
-    js j = {buf, buf + len, 0};
-
-    // added tokens (specials like <|endoftext|>; ids above the base vocab)
+    js root = {buf, buf + len, 0}, model = root, j;
     added_tokens added = {0};
-    if (find_key(&j, "added_tokens", 12)) {
-        parse_added_tokens(&j, &added);
-    }
-    if (j.failed) goto fail;
-
-    // vocab
-    if (!find_key(&j, "vocab", 5)) goto fail;
+    if (field(root, "added_tokens", &j) && !parse_added_tokens(&j, &added)) goto fail;
+    field(root, "model", &model);
+    if (!field(model, "vocab", &j)) goto fail;
     js_expect(&j, '{');
     if (j.failed) goto fail;
     {
@@ -684,7 +727,7 @@ tokenizer *tokenizer_load(const char *dir) {
             c.p++;
             n++;
         }
-        vmap_init(&t->vocab, n * 2 + 1024);
+        vmap_init(&vocab, n * 2 + 1024);
         int32_t max_id = -1;
         while (!js_peek(&j, '}')) {
             uint8_t key[MAX_TOK_BYTES];
@@ -693,8 +736,9 @@ tokenizer *tokenizer_load(const char *dir) {
             js_expect(&j, ':');
             long id = js_int(&j);
             if (j.failed) goto fail;
+            if (id > INT32_MAX) goto fail;
             if (id >= 0) {
-                vmap_put(&t->vocab, key, (size_t)kl, (int32_t)id);
+                vmap_put(&vocab, key, (size_t)kl, (int32_t)id);
                 if (id > max_id) max_id = (int32_t)id;
             }
             if (!js_peek(&j, ',')) break;
@@ -703,122 +747,61 @@ tokenizer *tokenizer_load(const char *dir) {
         js_expect(&j, '}');
         if (j.failed) goto fail;
 
-        // id -> bytes table (vocab + added tokens)
         t->nvocab = (size_t)(added.max_id > max_id ? added.max_id : max_id) + 1;
-        t->id_bytes = xcalloc(t->nvocab, sizeof(uint8_t *));
-        t->id_lens = xcalloc(t->nvocab, sizeof(size_t));
-        for (size_t i = 0; i < t->vocab.nslots; i++) {
-            vslot *s = &t->vocab.slots[i];
-            if (!s->used || s->id < 0 || (size_t)s->id >= t->nvocab) continue;
-            t->id_bytes[s->id] = xmalloc(s->len);
-            memcpy(t->id_bytes[s->id], s->bytes, s->len);
-            t->id_lens[s->id] = s->len;
-        }
-        for (size_t i = 0; i < added.n; i++) {
-            int32_t id = added.ids[i];
-            if (id < 0 || (size_t)id >= t->nvocab) continue;
-            t->id_bytes[id] = xmalloc(added.lens[i]);
-            memcpy(t->id_bytes[id], added.bytes[i], added.lens[i]);
-            t->id_lens[id] = added.lens[i];
-            if (added.lens[i] == 13 &&
-                memcmp(added.bytes[i], "<|endoftext|>", 13) == 0) {
-                t->eos_id = id;
-            }
-        }
+    }
+    if (field(model, "merges", &j) && !read_merges(j, &vocab, &t->merges)) goto fail;
+    for (int b = 0; b < 256; b++) t->byte_id[b] = vmap_get(&vocab, form[b], flen[b]);
 
-        t->at_n = added.n;
-        if (added.n) {
-            t->at_bytes = xmalloc(added.n * sizeof(uint8_t *));
-            t->at_lens = xmalloc(added.n * sizeof(size_t));
-            t->at_ids = xmalloc(added.n * sizeof(int32_t));
-            for (size_t i = 0; i < added.n; i++) {
-                t->at_bytes[i] = xmalloc(added.lens[i]);
-                memcpy(t->at_bytes[i], added.bytes[i], added.lens[i]);
-                t->at_lens[i] = added.lens[i];
-                t->at_ids[i] = added.ids[i];
-            }
+    t->id_bytes = xcalloc(t->nvocab, sizeof(*t->id_bytes));
+    t->id_lens = xcalloc(t->nvocab, sizeof(*t->id_lens));
+    for (size_t i = 0; i < vocab.nslots; i++) {
+        vslot *s = &vocab.slots[i];
+        if (!s->used) continue;
+        free(t->id_bytes[s->id]);
+        t->id_bytes[s->id] = s->bytes;
+        t->id_lens[s->id] = decode_form(&uni, s->bytes, s->len);
+        s->bytes = NULL;
+    }
+    t->at_n = added.n;
+    t->at_ids = added.ids;
+    added.ids = NULL;
+    t->next = xcalloc(t->at_n, sizeof(*t->next));
+    for (size_t i = t->at_n; i-- > 0;) {
+        int32_t id = t->at_ids[i];
+        size_t len = added.lens[i];
+        free(t->id_bytes[id]);
+        t->id_bytes[id] = xmalloc(len);
+        memcpy(t->id_bytes[id], added.bytes[i], len);
+        t->id_lens[id] = len;
+        if (len) {
+            uint8_t b = added.bytes[i][0];
+            t->next[i] = t->first[b];
+            t->first[b] = i + 1;
         }
     }
-
-    // merges ("left right" strings, rank = position)
-    if (find_key(&j, "merges", 6)) {
-        js_expect(&j, '[');
-        if (!j.failed) {
-            js c = j;
-            size_t n = 0;
-            while (!c.failed && !js_peek(&c, ']')) {
-                uint8_t pair[2 * MAX_TOK_BYTES];
-                if (js_string_raw(&c, pair, sizeof(pair)) < 0) break;
-                if (!js_peek(&c, ',')) break;
-                c.p++;
-                n++;
-            }
-            mmap_init(&t->merges, n * 2 + 1024);
-            int32_t rank = 0;
-            while (!js_peek(&j, ']')) {
-                uint8_t pair[2 * MAX_TOK_BYTES];
-                long pl = js_string_raw(&j, pair, sizeof(pair));
-                if (pl < 0) goto fail;
-                long sp = -1;
-                for (long i = 0; i < pl; i++) {
-                    if (pair[i] == ' ') sp = i;
-                }
-                if (sp > 0 && sp + 1 < pl) {
-                    int32_t a = vmap_get(&t->vocab, pair, (size_t)sp);
-                    int32_t b = vmap_get(&t->vocab, pair + sp + 1,
-                                         (size_t)(pl - sp - 1));
-                    if (a >= 0 && b >= 0) {
-                        // the merged token is left+right concatenated
-                        uint8_t merged_bytes[2 * MAX_TOK_BYTES];
-                        memcpy(merged_bytes, pair, (size_t)sp);
-                        memcpy(merged_bytes + sp, pair + sp + 1,
-                               (size_t)(pl - sp - 1));
-                        int32_t merged = vmap_get(&t->vocab, merged_bytes,
-                                                  (size_t)(pl - 1));
-                        mmap_put(&t->merges, (uint32_t)a, (uint32_t)b, rank,
-                                 merged);
-                    }
-                }
-                rank++;
-                if (!js_peek(&j, ',')) break;
-                j.p++;
-            }
-            js_expect(&j, ']');
-            if (j.failed) goto fail;
-        }
-    }
-    if (j.failed) goto fail;
-
+    t->eos_id = (int32_t)tokenizer_special(t, "<|endoftext|>");
+    goto done;
+fail:
+    tokenizer_free(t);
+    t = NULL;
+done:
+    vmap_free(&vocab);
+    vmap_free(&uni);
     free(buf);
     free(added.ids);
     free(added.bytes);
     free(added.lens);
     return t;
-fail:
-    free(buf);
-    free(added.ids);
-    free(added.bytes);
-    free(added.lens);
-    tokenizer_free(t);
-    return NULL;
 }
 
 void tokenizer_free(tokenizer *t) {
     if (!t) return;
-    vmap_free(&t->vocab);
     mmap_free(&t->merges);
-    vmap_free(&t->uni);
-    if (t->id_bytes) {
-        for (size_t i = 0; i < t->nvocab; i++) free(t->id_bytes[i]);
-        free(t->id_bytes);
-        free(t->id_lens);
-    }
-    if (t->at_bytes) {
-        for (size_t i = 0; i < t->at_n; i++) free(t->at_bytes[i]);
-        free(t->at_bytes);
-        free(t->at_lens);
-        free(t->at_ids);
-    }
+    for (size_t i = 0; i < t->nvocab && t->id_bytes; i++) free(t->id_bytes[i]);
+    free(t->id_bytes);
+    free(t->id_lens);
+    free(t->at_ids);
+    free(t->next);
     free(t);
 }
 
@@ -828,10 +811,10 @@ int64_t tokenizer_eos(const tokenizer *t) {
 
 int64_t tokenizer_special(const tokenizer *t, const char *content) {
     size_t len = strlen(content);
-    for (size_t i = 0; i < t->at_n; i++) {
-        if (t->at_lens[i] == len && memcmp(t->at_bytes[i], content, len) == 0) {
-            return t->at_ids[i];
-        }
+    if (!len) return -1;
+    for (size_t at = t->first[(uint8_t)content[0]]; at; at = t->next[at - 1]) {
+        int32_t id = t->at_ids[at - 1];
+        if (t->id_lens[id] == len && memcmp(t->id_bytes[id], content, len) == 0) return id;
     }
     return -1;
 }
@@ -839,21 +822,17 @@ int64_t tokenizer_special(const tokenizer *t, const char *content) {
 // bpe one pre-token: bytes in, token ids out. returns count, -1 on error.
 static long encode_chunk(const tokenizer *t, const uint8_t *s, size_t len,
                          int64_t *ids, size_t cap) {
-    int32_t *cur = xmalloc((len ? len : 1) * sizeof(int32_t));
-    int32_t *rank = xmalloc((len ? len : 1) * sizeof(int32_t));
-    size_t n = 0;
+    int32_t local[128];
+    int32_t *cur = len <= 64 ? local : xmalloc(2 * len * sizeof(*cur));
+    int32_t *rank = cur + len;
+    size_t n = len;
+    long result = -1;
     for (size_t i = 0; i < len; i++) {
-        int32_t id = vmap_get(&t->vocab, t->byte_form[s[i]],
-                              t->byte_form_len[s[i]]);
-        if (id < 0) {
-            free(cur);
-            free(rank);
-            return -1;
-        }
-        cur[n++] = id;
+        cur[i] = t->byte_id[s[i]];
+        if (cur[i] < 0) goto done;
     }
     for (size_t i = 0; i + 1 < n; i++) {
-        const mslot *m = mmap_find((merges_map *)&t->merges,
+        const mslot *m = mmap_find(&t->merges,
                                    (uint32_t)cur[i], (uint32_t)cur[i + 1]);
         rank[i] = m ? m->rank : -1;
     }
@@ -867,7 +846,7 @@ static long encode_chunk(const tokenizer *t, const uint8_t *s, size_t len,
             }
         }
         if (best == n) break;
-        const mslot *m = mmap_find((merges_map *)&t->merges,
+        const mslot *m = mmap_find(&t->merges,
                                    (uint32_t)cur[best], (uint32_t)cur[best + 1]);
         if (!m || m->merged < 0) {
             rank[best] = -1;
@@ -878,38 +857,37 @@ static long encode_chunk(const tokenizer *t, const uint8_t *s, size_t len,
         memmove(rank + best, rank + best + 1, (n - best - 2) * sizeof(int32_t));
         n--;
         if (best > 0) {
-            const mslot *l = mmap_find((merges_map *)&t->merges,
+            const mslot *l = mmap_find(&t->merges,
                                        (uint32_t)cur[best - 1],
                                        (uint32_t)cur[best]);
             rank[best - 1] = l ? l->rank : -1;
         }
         if (best + 1 < n) {
-            const mslot *r = mmap_find((merges_map *)&t->merges,
+            const mslot *r = mmap_find(&t->merges,
                                        (uint32_t)cur[best],
                                        (uint32_t)cur[best + 1]);
             rank[best] = r ? r->rank : -1;
         }
     }
-    if (n > cap) {
-        free(cur);
-        free(rank);
-        return -1;
+    if (n <= cap) {
+        for (size_t i = 0; i < n; i++) ids[i] = cur[i];
+        result = (long)n;
     }
-    for (size_t i = 0; i < n; i++) ids[i] = cur[i];
-    free(cur);
-    free(rank);
-    return (long)n;
+done:
+    if (cur != local) free(cur);
+    return result;
 }
 
 static int64_t added_at(const tokenizer *t, const uint8_t *s, size_t len,
                         size_t p, size_t *ml) {
     int64_t id = -1;
     *ml = 0;
-    for (size_t k = 0; k < t->at_n; k++) {
-        size_t l = t->at_lens[k];
-        if (l > *ml && l <= len - p && memcmp(s + p, t->at_bytes[k], l) == 0) {
+    for (size_t at = t->first[s[p]]; at; at = t->next[at - 1]) {
+        int32_t candidate = t->at_ids[at - 1];
+        size_t l = t->id_lens[candidate];
+        if (l > *ml && l <= len - p && memcmp(s + p, t->id_bytes[candidate], l) == 0) {
             *ml = l;
-            id = t->at_ids[k];
+            id = candidate;
         }
     }
     return id;
@@ -962,16 +940,9 @@ char *tokenizer_decode(tokenizer *t, const int64_t *ids, size_t n) {
         if (ids[i] < 0 || (size_t)ids[i] >= t->nvocab || !t->id_bytes[ids[i]]) {
             continue;
         }
-        const uint8_t *b = t->id_bytes[ids[i]];
-        size_t bl = t->id_lens[ids[i]], j = 0;
-        while (j < bl) {
-            // vocab keys are 1-2 byte utf-8 forms; map back to raw bytes
-            size_t fl = (b[j] & 0x80) == 0 ? 1 : 2;
-            if (j + fl > bl) fl = 1;
-            int32_t raw = vmap_get(&t->uni, b + j, fl);
-            out[p++] = raw >= 0 ? (char)(uint8_t)raw : (char)b[j];
-            j += fl;
-        }
+        size_t len = t->id_lens[ids[i]];
+        memcpy(out + p, t->id_bytes[ids[i]], len);
+        p += len;
     }
     out[p] = 0;
     return out;

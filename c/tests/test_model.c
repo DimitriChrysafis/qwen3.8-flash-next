@@ -3,8 +3,7 @@
 // decode logits match the prefill logits per position.
 //
 // with a directory argument the logits are also dumped to
-// /tmp/qwen_logits_c.bin and /tmp/qwen_decode_c.bin for parity checking
-// against an external reference.
+// the optional second directory (default /tmp) for parity checking.
 
 #include <math.h>
 #include <stdio.h>
@@ -305,7 +304,16 @@ static uint64_t build_tiny_dir(const char *dir, int HC, enum fixture type) {
     return startup;
 }
 
-static int run_forward(qmodel *m, int dump) {
+static int write_logits(const char *dir, const char *name, const float *data, size_t n) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/qwen_%s_c.bin", dir, name);
+    FILE *f = fopen(path, "wb");
+    if (!f) return 1;
+    size_t written = fwrite(data, sizeof(*data), n, f);
+    return fclose(f) != 0 || written != n;
+}
+
+static int run_forward(qmodel *m, const char *dump) {
     err_t err = {0};
     int64_t ids[] = {2, 3, 4, 1, 5, 6};
     size_t n = sizeof(ids) / sizeof(ids[0]);
@@ -339,27 +347,21 @@ static int run_forward(qmodel *m, int dump) {
         fprintf(stderr, "prefill/decode mismatch\n");
         return 1;
     }
-    if (dump) {
-        FILE *f = fopen("/tmp/qwen_logits_c.bin", "wb");
-        fwrite(logits, 4, (size_t)n * vocab, f);
-        fclose(f);
-        f = fopen("/tmp/qwen_decode_c.bin", "wb");
-        fwrite(decode, 4, (size_t)n * vocab, f);
-        fclose(f);
-    }
+    int failed = dump && (write_logits(dump, "logits", logits, n * vocab) ||
+                          write_logits(dump, "decode", decode, n * vocab));
     free(logits);
     free(decode);
-    return 0;
+    return failed;
 }
 
-static int check_model(const char *dir, uint64_t startup) {
+static int check_model(const char *dir, uint64_t startup, const char *dump) {
     err_t err = {0};
     qmodel *m = model_load(dir, 4, 1ull << 20, 1ull << 20, &err);
     if (!m) {
         fprintf(stderr, "model_load failed: %s\n", err.msg);
         return 1;
     }
-    int rc = run_forward(m, !startup);
+    int rc = run_forward(m, dump);
     if (startup && model_stats(m)->startup_bytes != startup) {
         fprintf(stderr, "unexpected startup reads: %llu, expected %llu\n",
                 (unsigned long long)model_stats(m)->startup_bytes, (unsigned long long)startup);
@@ -377,12 +379,12 @@ static int check_model(const char *dir, uint64_t startup) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1) return check_model(argv[1], 0);
+    if (argc > 1) return check_model(argv[1], 0, argc > 2 ? argv[2] : "/tmp");
     char dir[] = "/tmp/qwen_model_XXXXXX";
     if (!mkdtemp(dir)) return 1;
-    int rc = check_model(dir, build_tiny_dir(dir, 4, DENSE)) ||
-             check_model(dir, build_tiny_dir(dir, 2, DENSE)) ||
-             check_model(dir, build_tiny_dir(dir, 4, PACKED));
+    int rc = check_model(dir, build_tiny_dir(dir, 4, DENSE), NULL) ||
+             check_model(dir, build_tiny_dir(dir, 2, DENSE), NULL) ||
+             check_model(dir, build_tiny_dir(dir, 4, PACKED), NULL);
     build_tiny_dir(dir, 4, Q4_CONV);
     err_t err = {0};
     qmodel *m = model_load(dir, 2, 1 << 20, 1 << 20, &err);

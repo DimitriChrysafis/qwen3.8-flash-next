@@ -1,4 +1,5 @@
 CC ?= clang
+PYTHON ?= python3
 CFLAGS ?= -std=c11 -O3 -Wall -Wextra -Wno-unused-parameter -Isrc -I.
 DEPFLAGS = -MMD -MP
 LDLIBS = -framework Accelerate -licucore
@@ -27,7 +28,7 @@ test: $(TESTS)
 	@for t in $(TESTS); do ./$$t || exit 1; done
 
 parity: test_model
-	@./test_model
+	PYTHONPATH=../src:../tests $(PYTHON) tests/parity.py
 
 test_%: tests/test_%.c $(LIBOBJ) | $(OBJDIR)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -MF $(OBJDIR)/$@.d -o $@ $< $(LIBOBJ) $(LDLIBS)
